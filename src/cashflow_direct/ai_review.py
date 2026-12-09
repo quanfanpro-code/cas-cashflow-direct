@@ -21,7 +21,7 @@ from cashflow_direct.decision_policy import (
     unresolved_after_ai_review_action,
     validate_automatic_change_threshold,
 )
-from cashflow_direct.evidence import split_account_levels
+from cashflow_direct.evidence import RuleScore, split_account_levels
 from cashflow_direct.models import (
     AITask,
     CashflowComponent,
@@ -644,6 +644,37 @@ def merge_structured_ai_results(
     )
 
 
+def _with_verified_account_path(
+    result: StructuredAIResult,
+    evidence: RuleScore,
+    initial_conflict: bool,
+) -> StructuredAIResult:
+    """按同一个路径来源复核，保留已从序时账核实的业务事实。"""
+    path = result.account_path
+    if not path.candidate_item_ids and not result.summary.candidate_item_ids:
+        # 单凭程序的追查结果不能把未表态的 AI 当作同意改列。
+        return replace(result, business_conflict=result.business_conflict or initial_conflict)
+    candidates = tuple(dict.fromkeys((*path.candidate_item_ids, evidence.item_id)))
+    conflict = initial_conflict or path.conflict or len(candidates) > 1
+    quality = EvidenceQuality(evidence.account_part)
+    if len(candidates) == 1 and path.quality >= quality:
+        return replace(result, business_conflict=result.business_conflict or conflict)
+    verified_path = AISourceReview(
+        evidence.item_id if len(candidates) == 1 else "",
+        quality if len(candidates) == 1 else EvidenceQuality.WEAK,
+        "、".join(filter(None, (path.basis_text, *evidence.account_hits))),
+        tuple(dict.fromkeys((*path.classification_facts, *evidence.account_facts))),
+        conflict,
+        candidates,
+    )
+    return replace(
+        result,
+        account_path=verified_path,
+        sources_independent=False,
+        business_conflict=result.business_conflict or conflict,
+    )
+
+
 def recalculate_ai_evidence(result: StructuredAIResult):
     summary = EvidenceSourceAssessment(
         EvidenceSource.SUMMARY,
@@ -812,6 +843,7 @@ def resolve_structured_ai_results(
     *,
     failed_task_ids: set[str] | frozenset[str] = frozenset(),
     automatic_change_threshold: int = DEFAULT_AUTOMATIC_CHANGE_SCORE,
+    verified_account_paths: Mapping[str, RuleScore] | None = None,
 ) -> tuple[ClassificationDecision, ...]:
     """把AI对两个原始来源的解释交回系统，按既定门槛形成唯一后续动作。"""
     automatic_change_threshold = validate_automatic_change_threshold(
@@ -885,6 +917,12 @@ def resolve_structured_ai_results(
         ):
             raise ValueError(f"AI复核结果不完整：{decision.component_id}")
 
+        verified = (verified_account_paths or {}).get(decision.component_id)
+        if verified is not None:
+            component_results = [
+                _with_verified_account_path(result, verified, decision.business_conflict)
+                for result in component_results
+            ]
         assessments = [recalculate_ai_evidence(result) for result in component_results]
         candidate_ids = {
             assessment.candidate_item_id for assessment in assessments

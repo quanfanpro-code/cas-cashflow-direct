@@ -240,12 +240,15 @@ class ClassificationTests(unittest.TestCase):
         self.assertFalse(decision.resolved)
         self.assertEqual("conflicts", decision.original_item_state)
 
-    def test_ordinary_current_account_defaults_to_other_operating_cash(self) -> None:
+    def test_plain_current_account_wording_no_longer_defaults_to_operating_cash(self) -> None:
+        # 普通“往来款”只是结算用语，不再默认形成其他经营收支候选。
         rules = load_rule_pack(ROOT)
         received = classify_component(cashflow_component("收到甲单位往来款", 500_000), rules)
         paid = classify_component(cashflow_component("支付乙单位往来款", -500_000), rules)
-        self.assertEqual("CFO-03", received.system_item_id)
-        self.assertEqual("CFO-07", paid.system_item_id)
+        self.assertEqual("", received.system_item_id)
+        self.assertEqual("", paid.system_item_id)
+        self.assertEqual("no_candidate", received.candidate_status)
+        self.assertEqual("no_candidate", paid.candidate_status)
 
     def test_explicit_financing_evidence_overrides_current_account_default(self) -> None:
         decision = classify_component(

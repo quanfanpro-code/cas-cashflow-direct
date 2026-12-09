@@ -186,6 +186,7 @@ def classify_component(
     rules: RulePack,
     dictionary: object | None = None,
     summary_semantics: Mapping[str, SummarySemanticResult] | None = None,
+    trace_scores: Mapping[str, Sequence[RuleScore]] | None = None,
 ) -> ClassificationDecision:
     if component.account_mapping_status != "confirmed":
         raise ValueError("一级科目映射未全部确认，不能进入现金流分类")
@@ -250,11 +251,15 @@ def classify_component(
     if summary_semantics is None or component.summary not in summary_semantics:
         raise RuntimeError("摘要语义尚未完成，不能进入现金流分类")
     summary_result = summary_semantics[component.summary]
-    dictionary_scores = (
+    path_scores = (
         list(score_dictionary_hits(evidence_component, dictionary))
         if dictionary is not None
         else []
     )
+    # 同一笔欠款的历史用途补足路径侧证据。它与本行路径指向不同项目时，
+    # 沿用既有的业务冲突分流，不能以追查结果覆盖本行证据。
+    trace_extra = list(trace_scores.get(component.component_id, ())) if trace_scores else []
+    dictionary_scores = path_scores + trace_extra
     non_vat_path_candidates = {
         candidate_id
         for score in dictionary_scores
@@ -477,9 +482,10 @@ def classify_all(
     rules: RulePack,
     dictionary: object | None = None,
     summary_semantics: Mapping[str, SummarySemanticResult] | None = None,
+    trace_scores: Mapping[str, Sequence[RuleScore]] | None = None,
 ) -> tuple[ClassificationDecision, ...]:
     return tuple(
-        classify_component(component, rules, dictionary, summary_semantics)
+        classify_component(component, rules, dictionary, summary_semantics, trace_scores)
         for component in components
     )
 

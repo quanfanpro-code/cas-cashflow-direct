@@ -672,3 +672,21 @@ def test_illegal_input_is_isolated_before_candidate_generation() -> None:
     assert decision.candidate_item_ids == ()
     assert decision.decision_action == "isolate_invalid_input"
     assert decision.resolved is False
+
+
+def test_plain_current_account_wording_with_equipment_payable_keeps_only_path_candidate() -> None:
+    # 通用“往来款”摘要不再形成经营候选；“应付账款—设备款”路径单独产生设备购建候选，
+    # 摘要与路径之间不再出现来源冲突。
+    component = cashflow_component(
+        "付往来款",
+        -100,
+        ("应付账款_应付设备款",),
+        original_item_text="支付其他与经营活动有关的现金",
+    )
+
+    decision = classify_component(component, load_rule_pack(ROOT))
+
+    assert decision.summary_candidate_item_ids == ()
+    assert decision.account_path_candidate_item_ids == ("CFI-06",)
+    assert decision.source_conflict is False
+    assert "CFO-07" not in decision.candidate_item_ids

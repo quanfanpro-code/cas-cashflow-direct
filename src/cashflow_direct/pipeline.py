@@ -109,6 +109,8 @@ from cashflow_direct.normalization import (
     normalize_dataset,
     subtotal_exclusion_warning,
 )
+from cashflow_direct.evidence import RuleScore
+from cashflow_direct.payable_trace import trace_payable_payments
 from cashflow_direct.semantic_mapping import (
     DatasetMapping,
     MappingQuestion,
@@ -3079,12 +3081,69 @@ def run_classification(run_dir: Path) -> ClassificationStageResult:
             tuple(result.summary for result in semantic_results),
         )
     rules = load_rule_pack(PROJECT_ROOT)
-    candidate_decisions = classify_all(
+    dictionary = _dictionary_from_state(state)
+    summaries = _summary_semantics_from_state(state)
+    materiality = _materiality_from_state(state)
+    candidate_decisions = classify_all(components, rules, dictionary, summaries)
+    # 只对触发条件的普通往来付款追查本次输入账内的历史欠款；确认关联才补足
+    # 对方科目路径侧证据，其余保留线索。决定仍走统一评分与行动表。
+    trace_outcome = trace_payable_payments(
         components,
-        rules,
-        _dictionary_from_state(state),
-        _summary_semantics_from_state(state),
+        candidate_decisions,
+        entries,
+        summaries,
+        materiality,
+        dictionary,
+        item_names={key: item.name for key, item in rules.item_by_id.items()},
     )
+    trace_scores = {
+        item.component_id: (item.rule_score,) for item in trace_outcome.matches
+    }
+    if trace_scores:
+        candidate_decisions = classify_all(
+            components,
+            rules,
+            dictionary,
+            summaries,
+            trace_scores=trace_scores,
+        )
+    trace_filename = "往来款账内追查留痕.jsonl"
+    if trace_outcome.records or (_trace_dir(run_dir) / trace_filename).is_file():
+        file_name_by_id = {
+            str(item["file_id"]): Path(str(item["path"])).name
+            for item in state["files"]
+        }
+        enriched_records = []
+        for record in trace_outcome.records:
+            file_key = str(record.get("历史来源文件") or "")
+            enriched_records.append(
+                {**record, "历史来源文件": file_name_by_id.get(file_key, file_key)}
+            )
+        _write_trace_jsonl(run_dir, trace_filename, enriched_records)
+    match_record_by_id = {
+        str(record["付款业务"]): record
+        for record in trace_outcome.records
+        if record["结论"] == "明确匹配"
+    }
+    if match_record_by_id:
+        candidate_decisions = tuple(
+            replace(
+                decision,
+                reason=(
+                    f"{decision.reason}；账内追查：已对应本次序时账内历史欠款凭证"
+                    f"（凭证号{match_record_by_id[decision.component_id]['历史凭证号']}，"
+                    f"{match_record_by_id[decision.component_id]['历史凭证日期']}），"
+                    "历史用途补足对方科目路径证据"
+                ),
+            )
+            if decision.component_id in match_record_by_id
+            else decision
+            for decision in candidate_decisions
+        )
+    state["payable_trace"] = {
+        "matches": [asdict(item) for item in trace_outcome.matches],
+        "clues": [asdict(item) for item in trace_outcome.clues],
+    }
     routing = route_classification_decisions(
         components,
         candidate_decisions,
@@ -3479,6 +3538,10 @@ def import_ai_results(run_dir: Path, result_path: Path) -> AIStageResult:
                 automatic_change_threshold=int(
                     state["automatic_change_threshold"]
                 ),
+                verified_account_paths={
+                    match["component_id"]: RuleScore(**match["rule_score"])
+                    for match in state.get("payable_trace", {}).get("matches", ())
+                },
             )
             components = tuple(
                 _component_from_dict(payload)

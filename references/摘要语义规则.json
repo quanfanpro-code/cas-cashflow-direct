@@ -1,5 +1,5 @@
 {
-  "schema_version": "1.5.0",
+  "schema_version": "1.6.0",
   "scope": "一般企业现金流量表直接法摘要语义",
   "noise_patterns": [
     {"slot": "noise_date", "pattern": "(?:20\\d{2}[年./-])?\\d{1,2}[月./-]\\d{0,2}日?"},
@@ -90,7 +90,8 @@
       {"slot": "business_object", "value": "operating_deposit", "terms": ["履约保证金", "投标保证金", "经营保证金", "押金", "保证金"]},
       {"slot": "business_object", "value": "travel_expense", "terms": ["差旅费", "交通费", "住宿费"]},
       {"slot": "business_object", "value": "utilities", "terms": ["水电费", "电费", "水费", "燃气费"]},
-      {"slot": "business_object", "value": "operating_other", "terms": ["业务招待费", "餐饮费", "招待费", "过路费", "通行费", "停车费", "打的费", "打车费", "快递费", "打印费", "会务费", "会议费", "报名费", "培训费", "清理费", "物业费", "保安费", "电话费", "通讯费", "通信费", "短信费", "宽带费", "网络费", "办公费", "餐费", "油费", "手续费", "往来款"]},
+      {"slot": "business_object", "value": "operating_other", "terms": ["业务招待费", "餐饮费", "招待费", "过路费", "通行费", "停车费", "打的费", "打车费", "快递费", "打印费", "会务费", "会议费", "报名费", "培训费", "清理费", "物业费", "保安费", "电话费", "通讯费", "通信费", "短信费", "宽带费", "网络费", "办公费", "餐费", "油费", "手续费"]},
+      {"slot": "business_object", "value": "generic_settlement", "terms": ["往来款"]},
       {"slot": "business_object", "value": "investment_principal", "terms": ["理财产品本金", "长期股权投资", "理财本金", "投资本金", "股权投资款", "债权投资款", "投资款"]},
       {"slot": "business_object", "value": "investment_income", "terms": ["被投资单位分红", "收到股利", "债券投资利息", "结构性存款利息", "投资收益", "理财收益", "股利收入", "分红收入"]},
       {"slot": "business_object", "value": "long_asset", "terms": ["固定资产", "无形资产", "长期资产", "机器设备", "生产设备", "使用权资产"]},

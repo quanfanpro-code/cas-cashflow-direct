@@ -547,6 +547,25 @@ class SummarySemanticsTests(unittest.TestCase):
             (invalid.summary, insufficient.summary),
         )
 
+    def test_plain_current_account_wording_is_settlement_only_without_candidates(self):
+        # “付往来款”“收往来款”只是普通结算用语：不形成经营收支候选或归类得分，
+        # 原文仍被识别为往来款词条，也不需要摘要Agent补充。
+        for summary in ("付往来款", "收往来款"):
+            with self.subTest(summary=summary):
+                result = analyze_summary(summary, self.rules)
+                self.assertEqual("rule_complete", result.status)
+                self.assertEqual((), result.candidate_item_ids)
+                self.assertTrue(
+                    any(span.text == "往来款" for span in result.spans)
+                )
+                self.assertIsNone(build_summary_agent_task(result))
+
+        # 明确写出活动属性的往来款继续按具体语义处理，保留投资、筹资候选。
+        investing = analyze_summary("支付投资活动往来款", self.rules)
+        self.assertEqual(("CFI-09",), investing.candidate_item_ids)
+        financing = analyze_summary("支付筹资活动往来款", self.rules)
+        self.assertEqual(("CFF-06",), financing.candidate_item_ids)
+
     def test_rule_file_covers_all_statement_leaf_items(self):
         covered = {
             item_id
