@@ -468,6 +468,7 @@ def write_existing_statement_fixture(
     sheet.merge_cells(start_row=1, start_column=1, end_row=1, end_column=4)
     sheet.cell(1, 1, "现金流量表")
     sheet.cell(2, 1, "金额单位：万元")
+    sheet.cell(2, 4, "2026-12-31")
     for column, value in enumerate(["项目", "行次", "本期金额", "上期金额"], 1):
         sheet.cell(header_row, column, value)
     row = header_row + 1
@@ -737,6 +738,7 @@ def write_detail_plus_statement_fixture(path: Path) -> None:
     statement.merge_cells(start_row=1, start_column=1, end_row=1, end_column=4)
     statement.cell(1, 1, "现金流量表")
     statement.cell(2, 1, "金额单位：万元")
+    statement.cell(2, 4, "2026-12-31")
     header_row = 7
     for column, value in enumerate(["项目", "行次", "本期金额", "上期金额"], 1):
         statement.cell(header_row, column, value)

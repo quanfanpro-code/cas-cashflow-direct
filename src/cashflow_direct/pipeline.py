@@ -126,7 +126,7 @@ from cashflow_direct.statement import (
     journal_out_of_period,
     parse_existing_statement,
     reconcile_cash,
-    statement_period_end,
+    statement_period_end as extract_statement_period_end,
 )
 from cashflow_direct.state_integrity import assert_decision_store_consistent
 from cashflow_direct.summary_semantics import (
@@ -620,7 +620,16 @@ def run_preflight(
     statement_path: Path | None = None,
     notes: str | None = None,
     automatic_change_threshold: int = DEFAULT_AUTOMATIC_CHANGE_SCORE,
+    statement_period_end: str | None = None,
 ) -> PreflightResult:
+    if statement_period_end is not None:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", statement_period_end):
+            raise ValueError("--statement-period-end 必须是 YYYY-MM-DD")
+        try:
+            from datetime import date as _date
+            statement_period_end = _date.fromisoformat(statement_period_end).isoformat()
+        except ValueError as error:
+            raise ValueError("--statement-period-end 不是有效日期") from error
     automatic_change_threshold = validate_automatic_change_threshold(
         automatic_change_threshold
     )
@@ -808,7 +817,7 @@ def run_preflight(
         for entry in entries
         if (year := re.match(r"(\d{4})", entry.voucher_date))
     ) | frozenset(deferred_reference_years)
-    statement_cutoff: str | None = None
+    statement_cutoff: str | None = statement_period_end
     for registered in intake.active_files:
         is_designated = designated_target is not None and registered.path.resolve() == designated_target
         statement_by_sheet = detect_statement_sheets(registered.path, rules, reference_years)
@@ -832,7 +841,7 @@ def run_preflight(
                     f"指定的正表文件识别到多个现金流量表工作表：{registered.path.name}"
                 )
             existing_statement_path = str(registered.path)
-            statement_cutoff = statement_period_end(registered.path)
+            statement_cutoff = statement_cutoff or extract_statement_period_end(registered.path)
             hit = next(iter(statement_hits.values()))
             for key, value in _balances_from_existing(hit).items():
                 if value is not None:
@@ -845,7 +854,7 @@ def run_preflight(
             }
             if len(auto_hits) == 1:
                 hit = next(iter(auto_hits.values()))
-                statement_cutoff = statement_cutoff or statement_period_end(registered.path)
+                statement_cutoff = statement_cutoff or extract_statement_period_end(registered.path)
                 questions.append(
                     {
                         "file_id": registered.file_id,
@@ -885,6 +894,14 @@ def run_preflight(
                 f"序时账期间与客户正表不一致：正表截止日 {statement_cutoff}，"
                 f"序时账有 {count} 条期间外分录（最早 {earliest}，最晚 {latest}）。"
                 "请先剔除期间外分录后重新预检。"
+            )
+    elif not statement_cutoff and entries and (existing_statement_path or statement_candidates):
+        dates = sorted(entry.voucher_date[:10] for entry in entries if entry.voucher_date)
+        if dates:
+            raise ValueError(
+                "客户正表现流表没有列明报表日期：请向用户确认现流表期间（截止日）。"
+                f"序时账实际期间：{dates[0]} 至 {dates[-1]}（共 {len(entries)} 条）。"
+                "确认后请带 --statement-period-end YYYY-MM-DD 重新预检。"
             )
 
     recommended: dict[str, str] = {}
@@ -1198,7 +1215,7 @@ def confirm_mapping(run_dir: Path, decisions: Mapping[str, str]) -> StageResult:
             )
             state["cash_balances"] = balances
         if entries:
-            cutoff = statement_period_end(Path(str(state["existing_statement_path"])))
+            cutoff = extract_statement_period_end(Path(str(state["existing_statement_path"])))
             if cutoff:
                 count, earliest, latest = journal_out_of_period(entries, cutoff)
                 if count:

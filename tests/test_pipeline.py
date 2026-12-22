@@ -2267,5 +2267,42 @@ def test_preflight_accepts_explicit_paths(tmp_path, monkeypatch):
     assert code == 0
 
 
+def test_preflight_asks_statement_period_when_statement_has_no_date(tmp_path):
+    """正表未列日期时预检停止，并同时给出序时账实际期间。"""
+    import pytest
+    from openpyxl import load_workbook
+    from cashflow_direct.pipeline import run_preflight
+    from tests.fixture_factory import write_end_to_end_case
+
+    inputs = write_end_to_end_case(tmp_path, include_existing_statement=True)
+    journal, statement = inputs
+    workbook = load_workbook(statement)
+    sheet = workbook.active
+    for row in sheet.iter_rows():
+        for cell in row:
+            if cell.value == "2026-12-31":
+                cell.value = None
+    workbook.save(statement)
+
+    with pytest.raises(ValueError, match="向用户确认现流表期间") as error:
+        run_preflight(
+            inputs,
+            (1000000, 500000, 50000),
+            tmp_path / "输出",
+            statement_path=statement,
+        )
+    message = str(error.value)
+    assert "序时账实际期间：2026-01-01 至 2026-01-02" in message
+
+    result = run_preflight(
+        inputs,
+        (1000000, 500000, 50000),
+        tmp_path / "输出2",
+        statement_path=statement,
+        statement_period_end="2026-11-30",
+    )
+    assert result.run_dir.exists()
+
+
 if __name__ == "__main__":
     unittest.main()

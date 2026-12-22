@@ -47,6 +47,7 @@ def build_parser() -> argparse.ArgumentParser:
     preflight.add_argument("--trivial", required=True, help="明显微小错报临界值，单位元")
     preflight.add_argument("--output-parent", help="由 Skill 自动传递的输出父目录")
     preflight.add_argument("--statement-path", help="客户现有现金流量表正表文件；指定后只认该文件，识别失败即报错")
+    preflight.add_argument("--statement-period-end", help="客户正表期间截止日 YYYY-MM-DD；正表表头没有日期时，向用户确认后传入")
     preflight.add_argument("--notes", help="公司特殊规则注意事项文本文件路径（UTF-8），可选")
     preflight.add_argument(
         "--automatic-change-threshold",
@@ -145,6 +146,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 None if arguments.statement_path is None else Path(arguments.statement_path),
                 notes=notes,
                 automatic_change_threshold=arguments.automatic_change_threshold,
+                statement_period_end=arguments.statement_period_end,
             )
         elif arguments.command == "confirm-mapping":
             result = confirm_mapping(Path(arguments.run_dir), json.loads(arguments.decisions))
