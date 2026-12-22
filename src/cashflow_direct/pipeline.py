@@ -123,8 +123,10 @@ from cashflow_direct.statement import (
     compare_statement,
     detect_statement_sheets,
     internal_transfer_statement_adjustments,
+    journal_out_of_period,
     parse_existing_statement,
     reconcile_cash,
+    statement_period_end,
 )
 from cashflow_direct.state_integrity import assert_decision_store_consistent
 from cashflow_direct.summary_semantics import (
@@ -806,6 +808,7 @@ def run_preflight(
         for entry in entries
         if (year := re.match(r"(\d{4})", entry.voucher_date))
     ) | frozenset(deferred_reference_years)
+    statement_cutoff: str | None = None
     for registered in intake.active_files:
         is_designated = designated_target is not None and registered.path.resolve() == designated_target
         statement_by_sheet = detect_statement_sheets(registered.path, rules, reference_years)
@@ -829,6 +832,7 @@ def run_preflight(
                     f"指定的正表文件识别到多个现金流量表工作表：{registered.path.name}"
                 )
             existing_statement_path = str(registered.path)
+            statement_cutoff = statement_period_end(registered.path)
             hit = next(iter(statement_hits.values()))
             for key, value in _balances_from_existing(hit).items():
                 if value is not None:
@@ -841,6 +845,7 @@ def run_preflight(
             }
             if len(auto_hits) == 1:
                 hit = next(iter(auto_hits.values()))
+                statement_cutoff = statement_cutoff or statement_period_end(registered.path)
                 questions.append(
                     {
                         "file_id": registered.file_id,
@@ -873,6 +878,14 @@ def run_preflight(
                 )
     if designated_target is not None and not designated_hit:
         raise ValueError(f"指定的正表文件不在已选输入中：{statement_path}")
+    if statement_cutoff and entries:
+        count, earliest, latest = journal_out_of_period(entries, statement_cutoff)
+        if count:
+            raise ValueError(
+                f"序时账期间与客户正表不一致：正表截止日 {statement_cutoff}，"
+                f"序时账有 {count} 条期间外分录（最早 {earliest}，最晚 {latest}）。"
+                "请先剔除期间外分录后重新预检。"
+            )
 
     recommended: dict[str, str] = {}
     run_id = stable_id("RUN", run_dir.name, *(item.sha256 for item in intake.files))
@@ -1184,6 +1197,16 @@ def confirm_mapping(run_dir: Path, decisions: Mapping[str, str]) -> StageResult:
                 }
             )
             state["cash_balances"] = balances
+        if entries:
+            cutoff = statement_period_end(Path(str(state["existing_statement_path"])))
+            if cutoff:
+                count, earliest, latest = journal_out_of_period(entries, cutoff)
+                if count:
+                    raise ValueError(
+                        f"序时账期间与客户正表不一致：正表截止日 {cutoff}，"
+                        f"序时账有 {count} 条期间外分录（最早 {earliest}，最晚 {latest}）。"
+                        "请先剔除期间外分录后重新预检。"
+                    )
     account_records = () if new_questions else _prepare_account_mapping_state(state, entries)
     waiting_account = bool(account_records) and any(
         item.status != "confirmed" for item in account_records

@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from datetime import date, datetime
 from pathlib import Path
 
 from cashflow_direct.classification import RulePack, standardize_flow_item
@@ -58,6 +59,69 @@ class ExistingStatementResult:
     custom_rows: tuple[ExistingCustomRow, ...]
     unit_multiplier: int
     sheet_name: str = ""
+
+
+_DATE_IN_TEXT = re.compile(r"(20\d{2})\s*[年./-]\s*(\d{1,2})\s*[月./-]\s*(\d{1,2})\s*日?")
+
+
+def _statement_date(value: object) -> date | None:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str):
+        return None
+    match = _DATE_IN_TEXT.search(value)
+    if not match:
+        return None
+    try:
+        return date(int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError:
+        return None
+
+
+def statement_period_end(path: Path) -> str | None:
+    """读取正表表头上方日期，返回报表截止日 YYYY-MM-DD。"""
+    workbook = open_workbook_robust(path)
+    try:
+        ends: list[date] = []
+        for worksheet in workbook.worksheets:
+            rows = list(worksheet.iter_rows(values_only=True))
+            header = next(
+                (
+                    index
+                    for index, row in enumerate(rows)
+                    if any(
+                        _normalize_item_name(str(value)) == "项目"
+                        for value in row
+                        if value is not None
+                    )
+                ),
+                None,
+            )
+            if header is None:
+                continue
+            for row in rows[:header]:
+                ends.extend(
+                    parsed for value in row if (parsed := _statement_date(value)) is not None
+                )
+        return max(ends).isoformat() if ends else None
+    finally:
+        workbook.close()
+
+
+def journal_out_of_period(
+    entries: Sequence[NormalizedEntry], period_end: str
+) -> tuple[int, str, str]:
+    """返回不在正表当年且不晚于截止日的分录条数及最早、最晚日期。"""
+    year = period_end[:4]
+    outside = [
+        entry.voucher_date[:10]
+        for entry in entries
+        if entry.voucher_date
+        and (entry.voucher_date[:4] != year or entry.voucher_date[:10] > period_end)
+    ]
+    return (len(outside), min(outside), max(outside)) if outside else (0, "", "")
 
 
 @dataclass(frozen=True, slots=True)

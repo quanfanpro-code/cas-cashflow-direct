@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 from openpyxl import Workbook, load_workbook
 
@@ -18,8 +20,10 @@ from cashflow_direct.statement import (
     compare_statement,
     detect_statement_sheets,
     internal_transfer_statement_adjustments,
+    journal_out_of_period,
     parse_existing_statement,
     reconcile_cash,
+    statement_period_end,
 )
 from tests.fixture_factory import (
     cashflow_component,
@@ -731,6 +735,27 @@ def test_multi_year_column_selected_by_reference_years(tmp_path):
     assert isinstance(result, ExistingStatementResult)
     # 选 2025 列，200 元=20000 分（结果以分计）
     assert result.values["CFO-01"] == 20000
+
+
+def test_journal_period_must_match_statement_cutoff(tmp_path):
+    """正表截止日 11-30 时，12 月及以前年度分录必须被识别为期间外。"""
+    path = Path(tmp_path) / "正表.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "现金流量表"
+    ws.append(["现金流量表"])
+    ws.append(["单位名称：测试公司", None, None, datetime(2026, 11, 30)])
+    ws.append(["项目", "行次", "本年累计金额"])
+    ws.append(["销售商品、提供劳务收到的现金", 1, 100])
+    wb.save(path)
+    assert statement_period_end(path) == "2026-11-30"
+    entries = [
+        SimpleNamespace(voucher_date="2025-12-31"),
+        SimpleNamespace(voucher_date="2026-11-30"),
+        SimpleNamespace(voucher_date="2026-12-01"),
+    ]
+    assert journal_out_of_period(entries, "2026-11-30") == (2, "2025-12-31", "2026-12-01")
+    assert journal_out_of_period(entries[1:2], "2026-11-30") == (0, "", "")
 
 
 if __name__ == "__main__":
