@@ -9,7 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 TEXT_SUFFIXES = {".py", ".md", ".json", ".jsonl", ".csv"}
 ALLOWED_IMPORTS = {
-    "__future__", "argparse", "ast", "collections", "contextlib", "dataclasses", "datetime", "decimal",
+    "__future__", "argparse", "ast", "calendar", "collections", "contextlib", "dataclasses", "datetime", "decimal",
     "difflib", "enum", "hashlib", "json", "math", "os", "pathlib", "posixpath", "re", "shutil", "sqlite3",
     "subprocess", "sys", "time", "tkinter", "types", "typing", "unittest", "xml", "zipfile",
     "cashflow_direct", "src", "openpyxl", "pandas", "xlsxwriter",

@@ -77,6 +77,8 @@ class RoughReconciliation:
     expected_cent: int | None
     difference_cent: int | None
     source_file_ids: tuple[str, ...] = ()
+    check_basis: str = ""
+    note: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,8 +395,10 @@ def compute_rough_reconciliation(
     opening_cent: int,
     closing_cent: int,
     fx_cent: int,
+    *,
+    cash_scope_keys: frozenset[str] | set[str] | None = None,
 ) -> RoughReconciliation:
-    """单边现流明细在分类前与期末-期初-汇率影响对比；序时账形态不适用。"""
+    """单边明细沿用原口径；传入已确认现金范围时按实际现金行核对完整序时账。"""
     applicable_ids = tuple(
         sorted(
             file_id
@@ -403,14 +407,31 @@ def compute_rough_reconciliation(
             and profile.retained_side_values <= frozenset({"counterpart"})
         )
     )
-    if not applicable_ids:
-        return RoughReconciliation(False, "不适用", None, None, None, ())
-    detail_sum = sum(
-        entry_cash_delta_cent(entry)
-        for entry in entries
-        if entry.source.file_id in applicable_ids
-    )
     expected = closing_cent - opening_cent - fx_cent
+    if applicable_ids:
+        detail_sum = sum(
+            entry_cash_delta_cent(entry)
+            for entry in entries
+            if entry.source.file_id in applicable_ids
+        )
+        difference = detail_sum - expected
+        return RoughReconciliation(
+            True,
+            "相符" if difference == 0 else "存在差异",
+            detail_sum,
+            expected,
+            difference,
+            applicable_ids,
+            "单边现流明细",
+        )
+    if not cash_scope_keys:
+        return RoughReconciliation(False, "不适用", None, None, None, ())
+    cash_entries = [
+        entry
+        for entry in entries
+        if entry.account_name and account_key_for_entry(entry) in cash_scope_keys
+    ]
+    detail_sum = sum(entry.debit_cent - entry.credit_cent for entry in cash_entries)
     difference = detail_sum - expected
     return RoughReconciliation(
         True,
@@ -418,7 +439,9 @@ def compute_rough_reconciliation(
         detail_sum,
         expected,
         difference,
-        applicable_ids,
+        tuple(sorted({entry.source.file_id for entry in cash_entries})),
+        "完整序时账确认现金范围现金行",
+        f"按 {len(cash_entries)} 行实际现金分录借贷净变动核对；差异仅留痕提示，不强行调平",
     )
 
 

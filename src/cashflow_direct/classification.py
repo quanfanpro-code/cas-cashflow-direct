@@ -287,6 +287,7 @@ def classify_component(
             evidence_score=0,
             candidate_item_ids=(),
             summary_candidate_item_ids=summary_result.candidate_item_ids,
+            account_path_candidate_item_ids=(),
             original_item_state=pending_original_state,
             summary_quality=summary_result.quality.value,
             candidate_status="no_candidate",
@@ -315,6 +316,8 @@ def classify_component(
             resolved=False,
             evidence_score=0,
             candidate_item_ids=(),
+            summary_candidate_item_ids=(),
+            account_path_candidate_item_ids=(),
             original_item_state=pending_original_state,
             candidate_status="no_candidate",
             original_standard_item_id="" if exact_item is None else exact_item.item_id,
@@ -697,78 +700,63 @@ def route_classification_decisions(
             reason=route_reason,
         )
         routed.append(current)
-        if route.action is DecisionAction.AI_REVIEW:
-            task_decision = current
-            if not any(current.candidate_item_ids):
+        if route.action in {
+            DecisionAction.AI_REVIEW,
+            DecisionAction.DOUBLE_AI_REVIEW,
+        }:
+            summary_ids = tuple(current.summary_candidate_item_ids or ())
+            path_ids = tuple(current.account_path_candidate_item_ids or ())
+            summary_open = not summary_ids
+            path_open = not path_ids
+            open_sources = tuple(
+                name
+                for name, is_open in (("summary", summary_open), ("account_path", path_open))
+                if is_open
+            )
+            compatible_ids: tuple[str, ...] = ()
+            if open_sources or not current.candidate_item_ids:
                 compatible_ids = tuple(
                     item.item_id
-                    for item in load_rule_pack(
-                        Path(__file__).resolve().parents[2]
-                    ).statement_items
+                    for item in rule_pack.statement_items
                     if item.is_leaf and item.normal_direction == actual_direction
                 )
-                task_decision = replace(
-                    current,
-                    candidate_item_ids=tuple(
-                        dict.fromkeys(
-                            (*filter(None, current.candidate_item_ids), *compatible_ids)
-                        )
-                    ),
-                    summary_candidate_item_ids=(
-                        current.summary_candidate_item_ids
-                        if current.summary_candidate_item_ids
-                        else compatible_ids
-                    ),
-                    account_path_candidate_item_ids=(
-                        current.account_path_candidate_item_ids
-                        if current.account_path_candidate_item_ids
-                        else compatible_ids
-                    ),
-                )
-            tasks.append(build_ai_task(component, task_decision, company_notes))
-        elif route.action is DecisionAction.DOUBLE_AI_REVIEW:
-            task_decision = current
-            if not any(current.candidate_item_ids):
-                compatible_ids = tuple(
-                    item.item_id
-                    for item in load_rule_pack(
-                        Path(__file__).resolve().parents[2]
-                    ).statement_items
-                    if item.is_leaf and item.normal_direction == actual_direction
-                )
-                task_decision = replace(
-                    current,
-                    candidate_item_ids=tuple(
-                        dict.fromkeys(
-                            (*filter(None, current.candidate_item_ids), *compatible_ids)
-                        )
-                    ),
-                    summary_candidate_item_ids=(
-                        current.summary_candidate_item_ids
-                        if current.summary_candidate_item_ids
-                        else compatible_ids
-                    ),
-                    account_path_candidate_item_ids=(
-                        current.account_path_candidate_item_ids
-                        if current.account_path_candidate_item_ids
-                        else compatible_ids
-                    ),
-                )
-            base = build_ai_task(component, task_decision, company_notes)
-            for slot in ("A", "B"):
+            pool_ids = tuple(
+                dict.fromkeys((*current.candidate_item_ids, *summary_ids, *path_ids))
+            ) or compatible_ids
+            task_decision = replace(
+                current,
+                candidate_item_ids=pool_ids,
+                summary_candidate_item_ids=(
+                    compatible_ids if summary_open else summary_ids
+                ),
+                account_path_candidate_item_ids=(
+                    compatible_ids if path_open else path_ids
+                ),
+            )
+            if route.action is DecisionAction.AI_REVIEW:
                 tasks.append(
                     replace(
-                        base,
-                        task_id=stable_id(
-                            "AI",
-                            component.component_id,
-                            decision.system_item_id,
-                            "blind",
-                            slot,
-                        ),
-                        context=f"{base.context}；独立复核{slot}：不得查看另一复核结果",
+                        build_ai_task(component, task_decision, company_notes),
+                        open_candidate_sources=open_sources,
                     )
                 )
+            else:
+                base = build_ai_task(component, task_decision, company_notes)
+                for slot in ("A", "B"):
+                    tasks.append(
+                        replace(
+                            base,
+                            open_candidate_sources=open_sources,
+                            task_id=stable_id(
+                                "AI",
+                                component.component_id,
+                                decision.system_item_id,
+                                "blind",
+                                slot,
+                            ),
+                            context=f"{base.context}；独立复核{slot}：不得查看另一复核结果",
+                        )
+                    )
     relations = build_vat_companion_relations(components, source_allocations)
     routed = list(apply_vat_companion_relations(routed, relations))
     dependent_vat_ids = {

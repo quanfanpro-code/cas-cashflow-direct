@@ -41,6 +41,7 @@ from cashflow_direct.summary_semantics import (
     build_summary_agent_task,
     load_summary_rules,
 )
+from tests.互盲合成辅助 import run_with_proof
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -419,7 +420,7 @@ def _structured_ai_payload(
 
 def _complete_all_pending_ai(run_dir: Path, root: Path) -> None:
     state_path = run_dir / "计算留痕数据" / "运行状态.json"
-    for round_no in range(1, 9):
+    for round_no in range(1, 17):
         state = json.loads(state_path.read_text(encoding="utf-8-sig"))
         if state.get("stage") == "waiting_human":
             return
@@ -461,21 +462,30 @@ def _complete_all_pending_ai(run_dir: Path, root: Path) -> None:
                 "valid_results", ()
             )
         }
+        closed_ids = completed_ids | {
+            str(v) for v in state.get("ai_terminal_failure_ids", ())
+        } | {
+            str(v) for v in state.get("ai_unverified_task_ids", ())
+        }
+        manifest = state.get("ai_batch_manifest") or {}
+        active_ids = {str(v) for v in manifest.get("task_ids", ())}
         pending = [
-            task for task in state.get("ai_tasks", ()) if task["task_id"] not in completed_ids
+            task for task in state.get("ai_tasks", ())
+            if task["task_id"] in active_ids and task["task_id"] not in closed_ids
         ]
         if not pending:
             return
+        payloads = [_structured_ai_payload(task) for task in pending]
         result_path = root / f"自动完成AI复核_{round_no}.jsonl"
         result_path.write_text(
             "".join(
-                json.dumps(_structured_ai_payload(task), ensure_ascii=False) + "\n"
-                for task in pending
+                json.dumps(payload, ensure_ascii=False) + "\n"
+                for payload in payloads
             ),
             encoding="utf-8-sig",
         )
-        import_ai_results(run_dir, result_path)
-    raise AssertionError("测试用摘要和分类AI在八轮内仍未完成")
+        run_with_proof(run_dir, result_path, payloads, work_dir=root)
+    raise AssertionError("测试用摘要和分类AI在十六轮内仍未完成")
 
 
 class PipelineTests(unittest.TestCase):
@@ -913,34 +923,42 @@ class PipelineTests(unittest.TestCase):
             state = json.loads(state_path.read_text(encoding="utf-8-sig"))
 
             result_path = root / "结构化逐条结果.jsonl"
-            result_path.write_text(
-                "".join(
-                    json.dumps(
-                        {
-                            **_structured_ai_payload(
-                                task,
-                                candidate_item_id=task[
-                                    "account_path_candidate_item_ids"
-                                ][0],
-                            ),
-                            "sources_independent": False,
-                            "summary": {
-                                "candidate_item_id": "",
-                                "candidate_item_ids": [],
-                                "quality": "invalid",
-                                "basis_text": "",
-                                "classification_facts": [],
-                                "conflict": False,
-                            },
+            imported = None
+            for _round_no in range(1, 7):
+                state = json.loads(state_path.read_text(encoding="utf-8-sig"))
+                active_ids = set(state["ai_batch_manifest"]["task_ids"])
+                selected = [
+                    task for task in state["ai_tasks"] if task["task_id"] in active_ids
+                ]
+                if not selected:
+                    break
+                rows = [
+                    {
+                        **_structured_ai_payload(
+                            task,
+                            candidate_item_id=task[
+                                "account_path_candidate_item_ids"
+                            ][0],
+                        ),
+                        "sources_independent": False,
+                        "summary": {
+                            "candidate_item_id": "",
+                            "candidate_item_ids": [],
+                            "quality": "invalid",
+                            "basis_text": "",
+                            "classification_facts": [],
+                            "conflict": False,
                         },
-                        ensure_ascii=False,
-                    )
-                    + "\n"
-                    for task in state["ai_tasks"]
-                ),
-                encoding="utf-8-sig",
-            )
-            imported = import_ai_results(preflight.run_dir, result_path)
+                    }
+                    for task in selected
+                ]
+                result_path.write_text(
+                    "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
+                    encoding="utf-8-sig",
+                )
+                imported = run_with_proof(preflight.run_dir, result_path, rows, work_dir=root)
+                if imported.status == "AI 已完成":
+                    break
             validation_state = json.loads(
                 state_path.read_text(encoding="utf-8-sig")
             )["structured_ai_validation"]
@@ -1101,15 +1119,47 @@ class PipelineTests(unittest.TestCase):
                     encoding="utf-8-sig",
                 )
 
+            initial_state = json.loads(state_path.read_text(encoding="utf-8-sig"))
+            active_ids = list(initial_state["ai_batch_manifest"]["task_ids"])
+            task_by_id = {item["task_id"]: item for item in tasks}
+            first_selected = [task_by_id[tid] for tid in active_ids[:25]]
+            self.assertEqual({"A"}, {
+                "A" if "；独立复核A：" in item["context"] else "other"
+                for item in first_selected
+            })
+
             first_path = root / "第一批结果.jsonl"
-            write_results(first_path, tasks[:25])
-            first = import_ai_results(preflight.run_dir, first_path)
+            write_results(first_path, first_selected)
+            first = run_with_proof(
+                preflight.run_dir, first_path,
+                [_structured_ai_payload(item) for item in first_selected],
+                work_dir=root,
+            )
             self.assertEqual(25, first.valid_count)
             self.assertEqual(27, first.missing_count)
 
-            second_path = root / "第二批结果.jsonl"
-            write_results(second_path, tasks[25:])
-            second = import_ai_results(preflight.run_dir, second_path)
+            second = None
+            for round_no in range(1, 6):
+                state_now = json.loads(state_path.read_text(encoding="utf-8-sig"))
+                active_now = set(state_now["ai_batch_manifest"]["task_ids"])
+                done_now = {
+                    item["task_id"]
+                    for item in state_now["structured_ai_validation"]["valid_results"]
+                }
+                remaining_active = [
+                    item for item in tasks
+                    if item["task_id"] in active_now and item["task_id"] not in done_now
+                ]
+                if not remaining_active:
+                    break
+                second_path = root / f"第二批结果_{round_no}.jsonl"
+                write_results(second_path, remaining_active)
+                second = run_with_proof(
+                    preflight.run_dir, second_path,
+                    [_structured_ai_payload(item) for item in remaining_active],
+                    work_dir=root,
+                )
+            self.assertIsNotNone(second)
             self.assertEqual(52, second.valid_count)
             self.assertEqual(0, second.missing_count)
             self.assertEqual("AI 已完成", second.status)
@@ -1532,15 +1582,22 @@ class PipelineTests(unittest.TestCase):
             rejected = import_ai_results(preflight.run_dir, invented_result)
             self.assertEqual("AI 未完成", rejected.status)
 
+            task_a = next(t for t in tasks if "；独立复核A：" in t["context"])
+            task_b = next(t for t in tasks if "；独立复核B：" in t["context"])
             valid_result = root / "AI结构化结果.jsonl"
+            row_a = _structured_ai_payload(task_a)
             valid_result.write_text(
-                "".join(
-                    json.dumps(_structured_ai_payload(task), ensure_ascii=False) + "\n"
-                    for task in tasks
-                ),
+                json.dumps(row_a, ensure_ascii=False) + "\n",
                 encoding="utf-8-sig",
             )
-            completed = import_ai_results(preflight.run_dir, valid_result)
+            imported_a = run_with_proof(preflight.run_dir, valid_result, [row_a], work_dir=root)
+            self.assertEqual("AI 未完成", imported_a.status)
+            row_b = _structured_ai_payload(task_b)
+            valid_result.write_text(
+                json.dumps(row_b, ensure_ascii=False) + "\n",
+                encoding="utf-8-sig",
+            )
+            completed = run_with_proof(preflight.run_dir, valid_result, [row_b], work_dir=root)
             self.assertEqual("AI 已完成", completed.status)
             repeated = import_ai_results(preflight.run_dir, valid_result)
             self.assertEqual("AI 已完成", repeated.status)
@@ -1549,7 +1606,14 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual("最终可使用", final.overall_status)
             state = json.loads(state_path.read_text(encoding="utf-8-sig"))
             self.assertEqual("CFO-01", state["decisions"][0]["system_item_id"])
-            self.assertEqual(90, state["decisions"][0]["evidence_score"])
+            self.assertEqual(20, state["decisions"][0]["evidence_score"])
+            self.assertEqual(10, state["decisions"][0]["summary_quality"])
+            self.assertEqual(10, state["decisions"][0]["account_path_quality"])
+            self.assertEqual(
+                state["decisions"][0]["summary_quality"]
+                + state["decisions"][0]["account_path_quality"],
+                state["decisions"][0]["evidence_score"],
+            )
             workbook = load_workbook(final.workbook_path, data_only=False)
             try:
                 self.assertNotIn("AI复核记录", workbook.sheetnames)
@@ -1596,22 +1660,19 @@ class PipelineTests(unittest.TestCase):
             tasks = json.loads(state_path.read_text(encoding="utf-8-sig"))["ai_tasks"]
             self.assertEqual(2, len(tasks))
             result_path = root / "两份互盲结果.jsonl"
-            result_path.write_text(
-                "".join(
-                    json.dumps(
-                        _structured_ai_payload(
-                            task,
-                            summary_quality="weak",
-                            account_quality="weak",
-                        ),
-                        ensure_ascii=False,
-                    )
-                    + "\n"
-                    for task in tasks
-                ),
-                encoding="utf-8-sig",
-            )
-            imported = import_ai_results(preflight.run_dir, result_path)
+            imported = None
+            for task in sorted(tasks, key=lambda t: "A" if "；独立复核A：" in t["context"] else "B"):
+                row = _structured_ai_payload(
+                    task,
+                    summary_quality="weak",
+                    account_quality="weak",
+                )
+                result_path.write_text(
+                    json.dumps(row, ensure_ascii=False) + "\n",
+                    encoding="utf-8-sig",
+                )
+                imported = run_with_proof(preflight.run_dir, result_path, [row], work_dir=root)
+            self.assertEqual("AI 已完成", imported.status)
             self.assertEqual("AI 已完成", imported.status)
             state = json.loads(state_path.read_text(encoding="utf-8-sig"))
             self.assertTrue(state["decisions"][0]["resolved"])

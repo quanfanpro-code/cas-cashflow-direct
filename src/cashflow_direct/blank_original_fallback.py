@@ -42,6 +42,10 @@ def apply_blank_original_fallback(
     if (
         "structure_pending" in component.anomalies
         or decision.candidate_status == "structure_pending"
+        or decision.company_rule_conflict
+        or decision.vat_base_missing
+        or decision.net_item_facts_missing
+        or decision.individual_tax_fact_missing
         or decision.resolved
         or decision.excluded
         or decision.decision_action not in _FINAL_UNRESOLVED_ACTIONS

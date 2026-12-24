@@ -138,6 +138,8 @@ def _score(role: str, path: tuple[str, ...], values: tuple[object, ...], spec: d
             best = max(best, 10)
         elif len(normalized) > 2 and normalized in joined:
             best = max(best, 7)
+    if role in {"account_name", "account_code", "account_level1", "account_level1_code"} and "对方" in joined:
+        return 0
     # 简称只精确匹配末级表头，不能借上层标题命中其金额、编码等子列。
     leaf = path[-1].replace(" ", "") if path else ""
     if leaf and any(term.replace(" ", "") == leaf for term in spec.get("exact_terms", [])):
@@ -146,6 +148,73 @@ def _score(role: str, path: tuple[str, ...], values: tuple[object, ...], spec: d
     if role == "account_name":
         score += _account_path_bonus(path, values)
     return score
+
+
+def _cross_proved_level_roles(
+    sheet: SheetSnapshot,
+    band: HeaderBand,
+    candidates: Mapping[str, list[ColumnMapping]],
+) -> dict[str, ColumnMapping]:
+    four_roles = ("account_level1_code", "account_code", "account_level1", "account_name")
+    if any(not candidates.get(role) for role in four_roles):
+        return {}
+
+    def _cell_text(row: int, column: int) -> str:
+        value = _merged_value(sheet, row, column)
+        return "" if value is None else str(value).strip()
+
+    best: tuple[int, tuple[ColumnMapping, ...]] | None = None
+    for l1c in candidates["account_level1_code"]:
+        for code in candidates["account_code"]:
+            if code.column_index == l1c.column_index:
+                continue
+            for l1n in candidates["account_level1"]:
+                if l1n.column_index in (l1c.column_index, code.column_index):
+                    continue
+                for name in candidates["account_name"]:
+                    cols = (l1c.column_index, code.column_index, l1n.column_index, name.column_index)
+                    if len(set(cols)) < 4:
+                        continue
+                    sample_rows: list[tuple[str, str, str, str]] = []
+                    for row_index in range(band.row_end + 1, len(sheet.rows) + 1):
+                        quad = tuple(_cell_text(row_index, col) for col in cols)
+                        if not any(quad):
+                            continue
+                        sample_rows.append(quad)
+                    if len(sample_rows) < 2:
+                        continue
+                    if not all(
+                        all(quad)
+                        and quad[1].startswith(quad[0])
+                        and (len(quad[1]) > len(quad[0]) or quad[3] == quad[2])
+                        for quad in sample_rows
+                    ):
+                        continue
+                    if not any(len(quad[1]) > len(quad[0]) for quad in sample_rows):
+                        continue
+                    code_parent: dict[str, str] = {}
+                    parent_name: dict[str, str] = {}
+                    code_name: dict[str, str] = {}
+                    consistent = True
+                    for l1_code, c_code, l1_name, a_name in sample_rows:
+                        if (
+                            code_parent.setdefault(c_code, l1_code) != l1_code
+                            or parent_name.setdefault(l1_code, l1_name) != l1_name
+                            or code_name.setdefault(c_code, a_name) != a_name
+                        ):
+                            consistent = False
+                            break
+                    if not consistent:
+                        continue
+                    score = l1c.score + code.score + l1n.score + name.score
+                    quad_candidates = (l1c, code, l1n, name)
+                    if best is None or score > best[0]:
+                        best = (score, quad_candidates)
+                    elif score == best[0] and best[1] != quad_candidates:
+                        best = (score, ())
+    if best is None or not best[1]:
+        return {}
+    return dict(zip(four_roles, best[1]))
 
 
 def _map_band(
@@ -182,6 +251,12 @@ def _map_band(
     if any(not candidates[role] for role in ALWAYS_REQUIRED_ROLES):
         return None
 
+    four_roles = ("account_level1_code", "account_code", "account_level1", "account_name")
+    pre_selected = (
+        _cross_proved_level_roles(sheet, band, candidates)
+        if not any(role in overrides for role in four_roles)
+        else {}
+    )
     chosen: dict[str, ColumnMapping] = {}
     for role in roles:
         ranked = sorted(candidates[role], key=lambda item: (-item.score, item.column_index))
@@ -195,6 +270,9 @@ def _map_band(
             if selected is None:
                 raise ValueError(f"字段 {role} 的确认列不在候选范围内")
             chosen[role] = selected
+            continue
+        if role in pre_selected:
+            chosen[role] = pre_selected[role]
             continue
         if len(ranked) > 1 and ranked[0].score - ranked[1].score <= 1:
             samples = [str(value) for value in _sample_values(sheet, band, ranked[0].column_index)[:3]]

@@ -198,6 +198,47 @@ def validate_structure_ai_results(
     )
 
 
+def explain_structure_ai_failure(
+    task: StructureAITask,
+    payload: Mapping[str, object],
+) -> tuple[str, str]:
+    required = {
+        "task_id", "voucher_key", "review_round", "selected_entry_ids",
+        "confidence", "reason", "reviewer_id", "model_id", "reviewed_at",
+    }
+    missing = sorted(required - set(payload))
+    if missing:
+        return f"缺少必填字段：{'、'.join(missing)}", "按结构AI任务字段清单补齐后重发"
+    if str(payload.get("voucher_key", "")) != task.voucher_key:
+        return "凭证编号与任务不一致", f"将voucher_key改为当前任务的{task.voucher_key}"
+    if str(payload.get("review_round", "")) != task.review_round:
+        return "复核轮次与任务不一致", f"将review_round改为当前任务的{task.review_round}"
+    selected_raw = payload.get("selected_entry_ids")
+    selected = tuple(str(v) for v in selected_raw) if isinstance(selected_raw, (list, tuple)) else ()
+    selected_plan = str(payload.get("selected_plan_id", ""))
+    candidate_valid = (
+        selected_plan in task.candidate_plan_ids and not selected
+        if task.candidate_plan_ids
+        else selected in set(task.candidate_entry_id_combinations) and not selected_plan
+    )
+    confidence = str(payload.get("confidence", ""))
+    if confidence not in {"high", "low", "conflict"}:
+        return f"把握取值非法：{confidence}", "confidence只能填high、low或conflict"
+    if not candidate_valid and not (not selected and not selected_plan and confidence != "high"):
+        return "所选分录组合或方案超出当前任务候选范围", "只选candidate_entry_id_combinations或candidate_plan_ids中的既有项；无法确定时confidence填low且所选留空"
+    if not str(payload.get("reason", "")).strip():
+        return "选择理由为空", "填写金额守恒核对和选择依据"
+    if not str(payload.get("reviewer_id", "")).strip() or not str(payload.get("model_id", "")).strip():
+        return "复核人或模型标识为空", "填写非空reviewer_id与model_id"
+    try:
+        reviewed = datetime.fromisoformat(str(payload.get("reviewed_at", "")).replace("Z", "+00:00"))
+        if reviewed.tzinfo is None:
+            raise ValueError
+    except ValueError:
+        return "reviewed_at不是带时区的ISO时间", "填写如2026-01-01T09:00:00+08:00的时间格式"
+    return "与其他轮次复核人重复或互盲校验未通过", "互盲轮次A、B、C须使用不同reviewer_id，不得跨轮复用同一复核人"
+
+
 def resolve_structure_ai_request(
     request: Mapping[str, object],
     materiality_level: str,

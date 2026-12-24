@@ -41,6 +41,7 @@ from cashflow_direct.ai_review import (
     company_note_applies,
     company_note_is_active,
     chunk_ai_tasks,
+    explain_structured_ai_failure,
     merge_structured_ai_results,
     resolve_structured_ai_results,
     review_text_pattern as _review_text_pattern,
@@ -58,6 +59,7 @@ from cashflow_direct.component_structure_ai import (
     StructureAIResult,
     StructureAITask,
     build_structure_ai_tasks,
+    explain_structure_ai_failure,
     resolve_structure_ai_request,
     validate_structure_ai_results,
 )
@@ -123,12 +125,18 @@ from cashflow_direct.statement import (
     compare_statement,
     detect_statement_sheets,
     internal_transfer_statement_adjustments,
-    journal_out_of_period,
     parse_existing_statement,
+    read_non_statement_cash_balances,
     reconcile_cash,
+    split_out_of_period,
     statement_period_end as extract_statement_period_end,
 )
-from cashflow_direct.state_integrity import assert_decision_store_consistent
+from cashflow_direct.state_integrity import (
+    assert_ai_batch_manifest_consistent,
+    assert_decision_store_consistent,
+)
+from cashflow_direct.versions import AI_REVIEW_ROUND_PROTOCOL_VERSION
+from cashflow_direct.互盲执行证明 import verify_blind_execution
 from cashflow_direct.summary_semantics import (
     SummarySemanticResult,
     SummarySpan,
@@ -232,6 +240,9 @@ class AIStageResult:
     valid_count: int
     missing_count: int
     status: str
+    errors: tuple[dict[str, object], ...] = ()
+    invalid_ids: tuple[str, ...] = ()
+    active_batch_files: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,6 +442,10 @@ def _ai_records_from_state(
 def _ai_task_from_dict(payload: Mapping[str, object]) -> AITask:
     data = dict(payload)
     data["candidate_item_ids"] = tuple(data.get("candidate_item_ids", ()))
+    for key in ("summary_candidate_item_ids", "account_path_candidate_item_ids"):
+        if data.get(key) is not None:
+            data[key] = tuple(data[key])
+    data["open_candidate_sources"] = tuple(data.get("open_candidate_sources", ()))
     return AITask(**data)
 
 
@@ -529,6 +544,127 @@ def _assert_inputs_unchanged(state: Mapping[str, object]) -> None:
         raise RuntimeError("输入文件已被修改，请建立新运行目录后重新处理")
 
 
+def _assert_period_consistent(state: Mapping[str, object]) -> None:
+    period_check = state.get("period_check")
+    if not isinstance(period_check, Mapping) or not period_check.get("period_end"):
+        return
+    period_end = str(period_check["period_end"])
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", period_end):
+        raise RuntimeError("运行期间截止日格式异常，不能复用旧结果或交付")
+    from cashflow_direct.statement import parse_business_date
+
+    cutoff = parse_business_date(period_end)
+    if cutoff is None:
+        raise RuntimeError("运行期间截止日格式异常，不能复用旧结果或交付")
+    for entry in state.get("entries", ()):
+        date_text = str(entry.get("voucher_date", "") or "") if isinstance(entry, Mapping) else ""
+        if not date_text:
+            continue
+        parsed = parse_business_date(date_text)
+        if parsed is None:
+            raise RuntimeError(f"分录日期无法识别，不能复用旧结果或交付：{date_text}")
+        if parsed.year != cutoff.year or parsed > cutoff:
+            raise RuntimeError("期间外分录混入本期，不能复用旧结果或交付")
+
+
+def _assert_ai_evidence_consistent(
+    state: Mapping[str, object],
+    *,
+    require_all_tasks: bool = False,
+) -> None:
+    raw_tasks = state.get("ai_tasks", ())
+    if not isinstance(raw_tasks, (list, tuple)):
+        raise RuntimeError("AI复核任务记录异常，不能复用旧结果")
+    if raw_tasks and int(state.get("ai_schema_version", 0)) < 3:
+        raise RuntimeError("旧版AI任务状态不可沿用，请新建运行目录后重新处理")
+    task_ids_by_component: dict[str, set[str]] = {}
+    for item in raw_tasks:
+        if isinstance(item, Mapping) and item.get("task_id"):
+            task_ids_by_component.setdefault(str(item.get("component_id", "")), set()).add(
+                str(item["task_id"])
+            )
+    validation = state.get("structured_ai_validation")
+    validation = validation if isinstance(validation, Mapping) else {}
+    valid_ids = {
+        str(item.get("task_id", ""))
+        for item in validation.get("valid_results", ())
+        if isinstance(item, Mapping)
+    }
+    receipts = state.get("ai_task_receipts")
+    receipt_ids = {str(key) for key in receipts} if isinstance(receipts, Mapping) else set()
+    terminal_ids = {str(value) for value in state.get("ai_terminal_failure_ids", ())}
+    terminal_ids.update(str(value) for value in validation.get("terminal_failure_ids", ()))
+    unverified_ids = {str(value) for value in state.get("ai_unverified_task_ids", ())}
+    open_task_ids = {
+        task_id for task_ids in task_ids_by_component.values() for task_id in task_ids
+    } - terminal_ids - unverified_ids
+    check_ids: set[str] = set()
+    if require_all_tasks:
+        check_ids = open_task_ids
+    else:
+        for decision in state.get("decisions", ()):
+            if (
+                isinstance(decision, Mapping)
+                and decision.get("resolved")
+                and str(decision.get("decision_source", "")).startswith("ai_")
+            ):
+                component_tasks = task_ids_by_component.get(
+                    str(decision.get("component_id", "")), set()
+                )
+                check_ids.update(component_tasks - terminal_ids)
+    missing = check_ids - valid_ids
+    if missing:
+        raise RuntimeError(
+            "已完成AI复核结果记录缺失，不能复用或交付：" + "、".join(sorted(missing)[:3])
+        )
+    no_receipt = check_ids - receipt_ids
+    if no_receipt:
+        raise RuntimeError(
+            "程序复核收件回执缺失，不能以模型自报时间或旧文件代替复核："
+            + "、".join(sorted(no_receipt)[:3])
+        )
+    proofs = state.get("ai_execution_proofs")
+    proofs = proofs if isinstance(proofs, Mapping) else {}
+    run_id = str(state.get("run_id", ""))
+    seen_business_session: dict[tuple[str, str], str] = {}
+    seen_window_round: dict[str, str] = {}
+    for item in validation.get("valid_results", ()):
+        if not isinstance(item, Mapping) or str(item.get("review_round", "")) not in {"A", "B", "C"}:
+            continue
+        task_id = str(item.get("task_id", ""))
+        if task_id in terminal_ids or task_id in unverified_ids:
+            continue
+        proof = proofs.get(task_id)
+        session_id = str(proof.get("session_id", "")) if isinstance(proof, Mapping) else ""
+        window_id = str(proof.get("window_id", "")) if isinstance(proof, Mapping) else ""
+        round_label = str(item.get("review_round", ""))
+        component_id = str(item.get("component_id", ""))
+        packet_path = Path(str(proof.get("packet_path", ""))) if isinstance(proof, Mapping) else Path("")
+        packet_ok = (
+            isinstance(proof, Mapping)
+            and bool(str(proof.get("packet_sha256", "")))
+            and packet_path.is_file()
+            and hashlib.sha256(packet_path.read_bytes()).hexdigest() == str(proof.get("packet_sha256"))
+        )
+        if (
+            not isinstance(proof, Mapping)
+            or proof.get("verified") is not True
+            or not session_id
+            or not window_id
+            or str(proof.get("run_id", "")) != run_id
+            or str(proof.get("review_round", "")) != round_label
+            or not packet_ok
+        ):
+            raise RuntimeError(f"互盲复核执行证明或凭据缺失、过期或被篡改，不能交付或恢复：{task_id}")
+        business_key = (component_id, session_id)
+        if business_key in seen_business_session and seen_business_session[business_key] != round_label:
+            raise RuntimeError(f"同一业务跨互盲轮次共用执行会话，凭据不可信：{task_id}")
+        if window_id in seen_window_round and seen_window_round[window_id] != round_label:
+            raise RuntimeError(f"执行窗口混发不同互盲轮次，凭据不可信：{task_id}")
+        seen_business_session[business_key] = round_label
+        seen_window_round[window_id] = round_label
+
+
 def _profile_to_dict(profile: EvidenceProfile) -> dict[str, object]:
     return {
         "full_voucher": profile.full_voucher,
@@ -560,43 +696,51 @@ def _balances_from_existing(result: ExistingStatementResult) -> dict[str, int | 
         "opening_cent": result.values.get("CASH-OPENING"),
         "closing_cent": result.values.get("CASH-CLOSING"),
         "fx_cent": result.values.get("FX"),
+        "net_cash_cent": result.values.get("NET-CASH"),
     }
 
 
-def _read_cash_balances(path: Path) -> dict[str, tuple[int, int]]:
-    found: dict[str, tuple[int, int]] = {}
-    workbook = open_workbook_robust(path)
-    try:
-        for sheet in workbook.worksheets:
-            priority = 2 if "余额" in sheet.title else 1
-            unit_text = "|".join(
-                str(value)
-                for row in sheet.iter_rows(min_row=1, max_row=20, max_col=10, values_only=True)
-                for value in row
-                if value not in (None, "")
-            )
-            multiplier = 10_000 if "万元" in unit_text else 1
-            for row in sheet.iter_rows(min_row=1, max_row=100, max_col=10, values_only=True):
-                for index, value in enumerate(row[:-1]):
-                    if not isinstance(value, str) or row[index + 1] in (None, ""):
-                        continue
-                    key = None
-                    if "期初现金及现金等价物余额" in value:
-                        key = "opening_cent"
-                    elif "期末现金及现金等价物余额" in value:
-                        key = "closing_cent"
-                    elif "汇率变动对现金及现金等价物的影响" in value:
-                        key = "fx_cent"
-                    if key is not None:
-                        try:
-                            amount = yuan_to_cent(row[index + 1]) * multiplier
-                            if key not in found or priority > found[key][0]:
-                                found[key] = (priority, amount)
-                        except ValueError:
-                            continue
-    finally:
-        workbook.close()
-    return found
+def _read_cash_balances(
+    path: Path,
+    rules,
+    exclude_sheets: frozenset[str] = frozenset(),
+) -> dict[str, tuple[int, int]]:
+    return read_non_statement_cash_balances(path, rules, exclude_sheets)
+
+
+def _apply_period_check(
+    entries: list[NormalizedEntry],
+    cutoff: str | None,
+    issues: list[dict[str, object]],
+    included_cash_keys: frozenset[str] | set[str] | None = None,
+) -> tuple[list[NormalizedEntry], dict[str, object] | None, list[dict[str, object]], list[NormalizedEntry]]:
+    cleaned = [item for item in issues if item.get("code") != "OUT_OF_PERIOD"]
+    if not cutoff:
+        return entries, None, cleaned, []
+    kept, outside, summary = split_out_of_period(entries, cutoff, included_cash_keys)
+    if outside:
+        cash_text = (
+            "未确认现金范围暂不估算"
+            if summary["cash_impact_cent"] is None
+            else f"{int(summary['cash_impact_cent']) / 100:.2f} 元"
+        )
+        cleaned.append(
+            {
+                "file_id": "",
+                "file": "",
+                "sheet": "",
+                "cell": "",
+                "kind": "提示",
+                "code": "OUT_OF_PERIOD",
+                "message": (
+                    f"序时账期间检查：截止日 {cutoff}，期间外分录 {summary['count']} 条，"
+                    f"日期范围 {summary['earliest']} 至 {summary['latest']}，"
+                    f"涉及凭证 {summary['voucher_count']} 张；现金影响 {cash_text}"
+                    f"（{summary['cash_impact_note']}）。期间外分录不纳入本期，已单独留痕。"
+                ),
+            }
+        )
+    return kept, summary, cleaned, outside
 
 
 def _result_from_classification(state: Mapping[str, object], run_dir: Path) -> ClassificationStageResult:
@@ -621,7 +765,10 @@ def run_preflight(
     notes: str | None = None,
     automatic_change_threshold: int = DEFAULT_AUTOMATIC_CHANGE_SCORE,
     statement_period_end: str | None = None,
+    context_mode: str = "1M",
 ) -> PreflightResult:
+    if context_mode not in ("1M", "128K"):
+        raise ValueError(f"不支持的上下文模式：{context_mode}（仅支持 1M 或 128K）")
     if statement_period_end is not None:
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", statement_period_end):
             raise ValueError("--statement-period-end 必须是 YYYY-MM-DD")
@@ -668,6 +815,7 @@ def run_preflight(
     normalization_issues: list[dict[str, object]] = []
     sheet_structures: list[dict[str, object]] = []
     existing_statement_path: str | None = None
+    existing_statement_sheet: str | None = None
     profiles: dict[str, dict[str, object]] = {}
     designated_target = statement_path.resolve() if statement_path is not None else None
     designated_hit = False
@@ -677,7 +825,7 @@ def run_preflight(
     deferred_reference_years: set[int] = set()
     mapped_dataset_sheets_by_file: dict[str, frozenset[str]] = {}
     for registered in intake.active_files:
-        for key, candidate in _read_cash_balances(registered.path).items():
+        for key, candidate in _read_cash_balances(registered.path, rules).items():
             if key not in balance_candidates or candidate[0] > balance_candidates[key][0]:
                 balance_candidates[key] = candidate
         is_designated = designated_target is not None and registered.path.resolve() == designated_target
@@ -818,6 +966,7 @@ def run_preflight(
         if (year := re.match(r"(\d{4})", entry.voucher_date))
     ) | frozenset(deferred_reference_years)
     statement_cutoff: str | None = statement_period_end
+    has_ambiguous_statement = False
     for registered in intake.active_files:
         is_designated = designated_target is not None and registered.path.resolve() == designated_target
         statement_by_sheet = detect_statement_sheets(registered.path, rules, reference_years)
@@ -826,6 +975,7 @@ def run_preflight(
             for name, result in statement_by_sheet.items()
             if isinstance(result, ExistingStatementResult)
         }
+        mapped_names = mapped_dataset_sheets_by_file.get(registered.file_id, frozenset())
         if is_designated:
             designated_hit = True
             if not statement_hits:
@@ -841,8 +991,11 @@ def run_preflight(
                     f"指定的正表文件识别到多个现金流量表工作表：{registered.path.name}"
                 )
             existing_statement_path = str(registered.path)
-            statement_cutoff = statement_cutoff or extract_statement_period_end(registered.path)
             hit = next(iter(statement_hits.values()))
+            existing_statement_sheet = hit.sheet_name
+            statement_cutoff = statement_cutoff or extract_statement_period_end(
+                registered.path, sheet_name=hit.sheet_name
+            )
             for key, value in _balances_from_existing(hit).items():
                 if value is not None:
                     balance_candidates[key] = (3, value)
@@ -850,11 +1003,37 @@ def run_preflight(
             auto_hits = {
                 name: result
                 for name, result in statement_hits.items()
-                if name not in mapped_dataset_sheets_by_file.get(registered.file_id, frozenset())
+                if name not in mapped_names
             }
+            for sheet_name, item in statement_by_sheet.items():
+                if sheet_name in mapped_names or not isinstance(item, MappingQuestion):
+                    continue
+                reason = str(item.sample_values[0]) if item.sample_values else "未识别"
+                if "匹配率" in reason and "现金流量表" not in sheet_name:
+                    continue
+                has_ambiguous_statement = True
+                if statement_cutoff is None:
+                    sheet_end = extract_statement_period_end(registered.path, sheet_name=sheet_name)
+                    statement_cutoff = statement_cutoff or sheet_end
+                questions.append(
+                    {
+                        "file_id": registered.file_id,
+                        "file": registered.path.name,
+                        "sheet": sheet_name,
+                        "role": "statement_sheet",
+                        "recommended": "",
+                        "message": f"疑似正表工作表《{sheet_name}》识别失败：{reason}",
+                        "kind": "statement",
+                    }
+                )
             if len(auto_hits) == 1:
                 hit = next(iter(auto_hits.values()))
-                statement_cutoff = statement_cutoff or extract_statement_period_end(registered.path)
+                statement_cutoff = statement_cutoff or extract_statement_period_end(
+                    registered.path, sheet_name=hit.sheet_name
+                )
+                for key, value in _balances_from_existing(hit).items():
+                    if value is not None:
+                        balance_candidates[key] = (3, value)
                 questions.append(
                     {
                         "file_id": registered.file_id,
@@ -887,15 +1066,9 @@ def run_preflight(
                 )
     if designated_target is not None and not designated_hit:
         raise ValueError(f"指定的正表文件不在已选输入中：{statement_path}")
-    if statement_cutoff and entries:
-        count, earliest, latest = journal_out_of_period(entries, statement_cutoff)
-        if count:
-            raise ValueError(
-                f"序时账期间与客户正表不一致：正表截止日 {statement_cutoff}，"
-                f"序时账有 {count} 条期间外分录（最早 {earliest}，最晚 {latest}）。"
-                "请先剔除期间外分录后重新预检。"
-            )
-    elif not statement_cutoff and entries and (existing_statement_path or statement_candidates):
+    if not statement_cutoff and entries and (
+        existing_statement_path or statement_candidates or has_ambiguous_statement
+    ):
         dates = sorted(entry.voucher_date[:10] for entry in entries if entry.voucher_date)
         if dates:
             raise ValueError(
@@ -903,6 +1076,9 @@ def run_preflight(
                 f"序时账实际期间：{dates[0]} 至 {dates[-1]}（共 {len(entries)} 条）。"
                 "确认后请带 --statement-period-end YYYY-MM-DD 重新预检。"
             )
+    entries, period_check, normalization_issues, outside_entries = _apply_period_check(
+        entries, statement_cutoff, normalization_issues, None
+    )
 
     recommended: dict[str, str] = {}
     run_id = stable_id("RUN", run_dir.name, *(item.sha256 for item in intake.files))
@@ -911,6 +1087,7 @@ def run_preflight(
         "schema_version": versions["schema"],
         "versions": versions,
         "run_id": run_id,
+        "context_mode": context_mode,
         "stage": "preflight",
         "files": [
             {
@@ -928,6 +1105,7 @@ def run_preflight(
         "mappings": mappings,
         "mapping_questions": questions,
         "existing_statement_path": existing_statement_path,
+        "existing_statement_sheet": existing_statement_sheet,
         "statement_candidates": statement_candidates,
         "statement_confirmations": {},
         "dataset_candidates": dataset_candidates,
@@ -935,6 +1113,9 @@ def run_preflight(
         "cash_balances": {key: value for key, (_, value) in balance_candidates.items()},
         "evidence_profiles": profiles,
         "normalization_issues": normalization_issues,
+        "statement_period_end": statement_period_end,
+        "period_check": period_check,
+        "out_of_period_entries": [asdict(item) for item in outside_entries],
     }
     if notes:
         state["company_notes_raw"] = notes
@@ -1001,7 +1182,7 @@ def run_preflight(
         state["stage"] = "waiting_account_mapping"
         status = "waiting_account_mapping"
     else:
-        recommended = _prepare_cash_scope_state(state)
+        recommended = _prepare_cash_scope_state(state) if entries else {}
         state["stage"] = "waiting_cash_scope"
         status = "waiting_cash_scope"
     _save_state(run_dir, state)
@@ -1011,7 +1192,9 @@ def run_preflight(
 def confirm_mapping(run_dir: Path, decisions: Mapping[str, str]) -> StageResult:
     state = _load_state(run_dir)
     _assert_inputs_unchanged(state)
-    confirmations = dict(state.get("mapping_confirmations", {}))
+    old_confirmations = dict(state.get("mapping_confirmations", {}))
+    old_dataset_confirmations = dict(state.get("dataset_confirmations", {}))
+    confirmations = dict(old_confirmations)
     confirmations.update(decisions)
     files_by_id = {str(item["file_id"]): Path(str(item["path"])) for item in state["files"]}
 
@@ -1064,32 +1247,95 @@ def confirm_mapping(run_dir: Path, decisions: Mapping[str, str]) -> StageResult:
             str(question.get("file_id", "")), frozenset()
         )
     ]
-    if not pending_questions and not statement_candidates and not dataset_candidates:
-        state["mapping_confirmations"] = confirmations
-        records = _prepare_account_mapping_state(
-            state, tuple(_entry_from_dict(item) for item in state["entries"])
+    for question in pending_questions:
+        full_key = f"{question['file_id']}:{question.get('sheet', '')}:{question['role']}"
+        legacy_key = f"{question['file_id']}:{question['role']}"
+        if not (confirmations.get(full_key) or confirmations.get(legacy_key)):
+            raise ValueError(f"等待字段确认：缺少 {full_key}")
+
+    def _overrides_for(file_id: str) -> dict[str, dict[str, int]]:
+        result: dict[str, dict[str, int]] = {}
+        prefix = f"{file_id}:"
+        target_sheets = {
+            str(item["sheet"])
+            for item in (*state.get("mappings", ()), *dataset_candidates)
+            if str(item["file_id"]) == file_id
+        } | {
+            str(item.get("sheet", ""))
+            for item in pending_questions
+            if str(item["file_id"]) == file_id and item.get("sheet")
+        }
+        for record_key, record_choice in confirmations.items():
+            record_key = str(record_key)
+            if not record_key.startswith(prefix):
+                continue
+            remainder = record_key[len(prefix):]
+            try:
+                col = column_index_from_string(str(record_choice).strip().upper())
+            except ValueError:
+                continue
+            if ":" in remainder:
+                sheet_part, _, role_part = remainder.partition(":")
+                if not sheet_part or not role_part or sheet_part in ("statement", "dataset"):
+                    continue
+                result.setdefault(sheet_part, {})[role_part] = col
+            elif remainder not in ("statement", "dataset", "statement_sheet", "dataset_sheet"):
+                for sheet_name in target_sheets:
+                    result.setdefault(sheet_name, {})[remainder] = col
+        return result
+
+    overrides_by_file = {file_id: _overrides_for(file_id) for file_id in files_by_id}
+    current_roles_by_sheet = {
+        (str(item["file_id"]), str(item["sheet"])): item.get("roles", {})
+        for item in state.get("mappings", ())
+    }
+    pending_files = {str(item["file_id"]) for item in pending_questions}
+    files_to_refresh: set[str] = set()
+    for file_id, overrides in overrides_by_file.items():
+        dataset_changed = any(
+            old_dataset_confirmations.get(f"{file_id}:dataset:{c['sheet']}")
+            != dataset_confirmations[f"{file_id}:dataset:{c['sheet']}"]
+            for c in dataset_candidates
+            if str(c["file_id"]) == file_id
         )
-        waiting_account = any(item.status != "confirmed" for item in records)
-        if not waiting_account:
-            _prepare_cash_scope_state(state)
-        state["stage"] = (
-            "waiting_account_mapping" if waiting_account else "waiting_cash_scope"
+        field_changed = False
+        for sheet, roles_map in overrides.items():
+            if (file_id, sheet) not in current_roles_by_sheet:
+                field_changed = True
+                break
+            current_roles = current_roles_by_sheet[(file_id, sheet)]
+            for role, col in roles_map.items():
+                current_letter = current_roles.get(role)
+                if current_letter is None or column_index_from_string(str(current_letter).upper()) != col:
+                    field_changed = True
+                    break
+            if field_changed:
+                break
+        if file_id in pending_files or dataset_changed or field_changed:
+            files_to_refresh.add(file_id)
+
+    downstream_started = (
+        any(
+            key in state
+            for key in ("cash_scope", "account_dictionary", "classification_summary", "decisions")
         )
-        _save_state(run_dir, state)
-        return StageResult(
-            str(state["run_id"]),
-            Path(run_dir),
-            "mapping",
-            "waiting" if waiting_account else "completed",
-            "确认客户一级科目" if waiting_account else "确认现金范围",
+        or bool(state.get("account_mapping_confirmations"))
+        or str(state.get("stage", "")) not in {
+            "preflight",
+            "waiting_mapping",
+            "waiting_account_mapping",
+            "waiting_cash_scope",
+        }
+    )
+    if files_to_refresh and downstream_started:
+        raise RuntimeError(
+            "字段映射已被后续确认或处理使用，无法安全保留旧运行；请新建运行目录重新预检"
         )
 
-    pending_by_file: dict[str, list[dict[str, object]]] = {}
-    for question in pending_questions:
-        pending_by_file.setdefault(str(question["file_id"]), []).append(question)
-    # 带疑似数据工作表候选的文件也要重新归一化，把用户确认使用的表入库
-    for candidate in dataset_candidates:
-        pending_by_file.setdefault(str(candidate["file_id"]), [])
+    if not files_to_refresh and downstream_started:
+        return StageResult(
+            str(state["run_id"]), Path(run_dir), "mapping", "completed", "字段映射未变化"
+        )
 
     new_questions: list[dict[str, object]] = []
     new_entries: list[NormalizedEntry] = []
@@ -1099,44 +1345,23 @@ def confirm_mapping(run_dir: Path, decisions: Mapping[str, str]) -> StageResult:
     }
     new_mappings: list[dict[str, object]] = []
     new_issues: list[dict[str, object]] = []
-    mapped_sheets = {
-        (str(item["file_id"]), str(item["sheet"])) for item in state.get("mappings", ())
-    }
-    for file_id, questions in pending_by_file.items():
-        # 把所有已确认的字段映射一并作为列覆盖传回，避免只带"当前待确认项"
-        # 导致先确认过的字段在下一轮重新变回待确认、形成两字段来回切换死循环。
-        overrides_by_sheet: dict[str, dict[str, int]] = {}
-        for record_key, record_choice in confirmations.items():
-            # 只取属于本文件、且为"工作表:字段"形式的角色键
-            prefix = f"{file_id}:"
-            if not record_key.startswith(prefix):
+    for file_id in sorted(files_to_refresh):
+        path = files_by_id[file_id]
+        overrides_by_sheet = dict(overrides_by_file[file_id])
+        for question in pending_questions:
+            if str(question["file_id"]) != file_id:
                 continue
-            remainder = record_key[len(prefix):]
-            if ":" not in remainder:
-                continue
-            sheet_part, _, role_part = remainder.partition(":")
-            if not sheet_part or not role_part or sheet_part == "statement":
-                continue
-            try:
-                col = column_index_from_string(str(record_choice).strip().upper())
-            except ValueError:
-                continue  # 不是字段列映射（如正表 use/ignore），跳过
-            overrides_by_sheet.setdefault(sheet_part, {})[role_part] = col
-        for question in questions:
             role = str(question["role"])
             sheet_name = str(question.get("sheet", ""))
             full_key = f"{file_id}:{sheet_name}:{role}"
             legacy_key = f"{file_id}:{role}"
-            choice = confirmations.get(full_key, confirmations.get(legacy_key))
-            if not choice:
-                raise ValueError(f"等待字段确认：缺少 {full_key}")
+            choice = confirmations.get(full_key) or confirmations.get(legacy_key)
             try:
                 overrides_by_sheet.setdefault(sheet_name, {})[role] = column_index_from_string(
                     str(choice).strip().upper()
                 )
             except ValueError as error:
                 raise ValueError(f"字段 {full_key} 的确认值必须是 Excel 列字母") from error
-        path = files_by_id[file_id]
         excluded_here = frozenset(ignored_dataset_sheets_by_file.get(file_id, ()))
         for mapping in infer_dataset_mappings(
             scan_workbook(path), overrides_by_sheet, exclude_sheets=excluded_here
@@ -1151,8 +1376,6 @@ def confirm_mapping(run_dir: Path, decisions: Mapping[str, str]) -> StageResult:
                         "recommended": mapping.recommended.column_letter,
                     }
                 )
-                continue
-            if (file_id, mapping.sheet_name) in mapped_sheets:
                 continue
             normalized = normalize_dataset(path, file_id, mapping)
             new_entries.extend(normalized.entries)
@@ -1177,35 +1400,94 @@ def confirm_mapping(run_dir: Path, decisions: Mapping[str, str]) -> StageResult:
                 }
                 for issue in (*normalized.errors, *normalized.exclusions)
             )
+            new_issues.extend(
+                {
+                    "file_id": file_id,
+                    "file": path.name,
+                    "sheet": issue.source.sheet_name,
+                    "cell": issue.source.cell_range,
+                    "kind": "警告",
+                    "message": issue.message,
+                }
+                for issue in normalized.warnings
+            )
+            warning = subtotal_exclusion_warning(normalized)
+            if warning is not None:
+                new_issues.append({"file_id": file_id, "file": path.name, "sheet": mapping.sheet_name, "cell": "", **warning})
 
-    entries = [_entry_from_dict(item) for item in state["entries"]] + new_entries
+    entries = [
+        _entry_from_dict(item)
+        for item in (
+            *state.get("entries", ()),
+            *state.get("out_of_period_entries", ()),
+        )
+        if str(item["source"]["file_id"]) not in files_to_refresh
+    ] + new_entries
     state["entries"] = [asdict(item) for item in entries]
-    state["mappings"] = [*state.get("mappings", ()), *new_mappings]
-    state["normalization_issues"] = [*state.get("normalization_issues", ()), *new_issues]
+    state["mappings"] = [
+        item for item in state.get("mappings", ()) if str(item["file_id"]) not in files_to_refresh
+    ] + new_mappings
+    state["normalization_issues"] = [
+        item for item in state.get("normalization_issues", ()) if str(item.get("file_id")) not in files_to_refresh
+    ] + new_issues
     state["mapping_questions"] = new_questions
     state["mapping_confirmations"] = confirmations
     state["statement_confirmations"] = statement_confirmations
     state["dataset_confirmations"] = dataset_confirmations
     state["evidence_profiles"] = profiles
-    use_paths = {
-        str(files_by_id[str(candidate["file_id"])])
+    use_candidates = [
+        candidate
         for candidate in statement_candidates
         if statement_confirmations.get(f"{candidate['file_id']}:statement:{candidate['sheet']}") == "use"
+    ]
+    use_paths = {
+        str(files_by_id[str(candidate["file_id"])]) for candidate in use_candidates
     }
     if len(use_paths) > 1:
         raise RuntimeError("多个文件被确认为客户现有正表，请只保留一个")
     if use_paths:
         state["existing_statement_path"] = next(iter(use_paths))
+        state["existing_statement_sheet"] = next(
+            (
+                str(candidate["sheet"])
+                for candidate in use_candidates
+                if str(files_by_id[str(candidate["file_id"])]) == state["existing_statement_path"]
+            ),
+            None,
+        )
     elif statement_candidates:
         # 存在待确认的疑似正表但均未确认纳入核对时，清空正表登记
         state["existing_statement_path"] = None
+        state["existing_statement_sheet"] = None
+    reference_years = frozenset(
+        int(match.group(1))
+        for entry in entries
+        if (match := re.match(r"(\d{4})", entry.voucher_date))
+    )
+    rules = load_rule_pack(PROJECT_ROOT)
+    base_balances: dict[str, tuple[int, int]] = {}
+    for file_id, file_path in files_by_id.items():
+        excluded_statement_sheets = frozenset(
+            str(candidate["sheet"])
+            for candidate in statement_candidates
+            if str(candidate["file_id"]) == file_id
+        ) | frozenset(ignored_dataset_sheets_by_file.get(file_id, ()))
+        for key, candidate_value in _read_cash_balances(
+            file_path, rules, excluded_statement_sheets
+        ).items():
+            if key not in base_balances or candidate_value[0] > base_balances[key][0]:
+                base_balances[key] = candidate_value
+    balances: dict[str, int | None] = {
+        key: value for key, (_, value) in base_balances.items()
+    }
     # 无待确认疑似正表时，保留 preflight 通过 --statement-path 指定的正表
     if state["existing_statement_path"] is not None:
         parsed = parse_existing_statement(
-            Path(str(state["existing_statement_path"])), load_rule_pack(PROJECT_ROOT)
+            Path(str(state["existing_statement_path"])),
+            rules,
+            reference_years,
         )
         if isinstance(parsed, ExistingStatementResult):
-            balances = dict(state.get("cash_balances", {}))
             balances.update(
                 {
                     key: value
@@ -1213,17 +1495,31 @@ def confirm_mapping(run_dir: Path, decisions: Mapping[str, str]) -> StageResult:
                     if value is not None
                 }
             )
-            state["cash_balances"] = balances
-        if entries:
-            cutoff = extract_statement_period_end(Path(str(state["existing_statement_path"])))
-            if cutoff:
-                count, earliest, latest = journal_out_of_period(entries, cutoff)
-                if count:
-                    raise ValueError(
-                        f"序时账期间与客户正表不一致：正表截止日 {cutoff}，"
-                        f"序时账有 {count} 条期间外分录（最早 {earliest}，最晚 {latest}）。"
-                        "请先剔除期间外分录后重新预检。"
-                    )
+    state["cash_balances"] = balances
+    existing_sheet = state.get("existing_statement_sheet")
+    cutoff = state.get("statement_period_end") or (
+        extract_statement_period_end(
+            Path(str(state["existing_statement_path"])),
+            sheet_name=str(existing_sheet) if existing_sheet else None,
+        )
+        if state.get("existing_statement_path")
+        else None
+    )
+    cash_keys = (
+        frozenset(str(key) for key in state["cash_scope"]["included_keys"])
+        if state.get("cash_scope")
+        else None
+    )
+    entries, period_check, updated_issues, outside_entries = _apply_period_check(
+        entries,
+        str(cutoff) if cutoff else None,
+        list(state["normalization_issues"]),
+        cash_keys,
+    )
+    state["entries"] = [asdict(item) for item in entries]
+    state["normalization_issues"] = updated_issues
+    state["period_check"] = period_check
+    state["out_of_period_entries"] = [asdict(item) for item in outside_entries]
     account_records = () if new_questions else _prepare_account_mapping_state(state, entries)
     waiting_account = bool(account_records) and any(
         item.status != "confirmed" for item in account_records
@@ -1237,22 +1533,23 @@ def confirm_mapping(run_dir: Path, decisions: Mapping[str, str]) -> StageResult:
         if waiting_account
         else "waiting_cash_scope"
     )
-    if new_entries:
-        with _store(run_dir).stage("mapping") as connection:
-            connection.executemany(
-                "INSERT OR REPLACE INTO source_entry(record_id, payload_json) VALUES (?, ?)",
-                ((entry.entry_id, json.dumps(asdict(entry), ensure_ascii=False)) for entry in new_entries),
-            )
-            connection.executemany(
-                "INSERT OR REPLACE INTO field_mapping(record_id, payload_json) VALUES (?, ?)",
+    with _store(run_dir).stage("mapping") as connection:
+        connection.execute("DELETE FROM source_entry")
+        connection.executemany(
+            "INSERT INTO source_entry(record_id, payload_json) VALUES (?, ?)",
+            ((item["entry_id"], json.dumps(item, ensure_ascii=False)) for item in state["entries"]),
+        )
+        connection.execute("DELETE FROM field_mapping")
+        connection.executemany(
+            "INSERT INTO field_mapping(record_id, payload_json) VALUES (?, ?)",
+            (
                 (
-                    (
-                        stable_id("MAP", item["file_id"], item["sheet"]),
-                        json.dumps(item, ensure_ascii=False),
-                    )
-                    for item in new_mappings
-                ),
-            )
+                    stable_id("MAP", item["file_id"], item["sheet"]),
+                    json.dumps(item, ensure_ascii=False),
+                )
+                for item in state["mappings"]
+            ),
+        )
     _save_state(run_dir, state)
     return StageResult(
         str(state["run_id"]),
@@ -1361,6 +1658,12 @@ def confirm_cash_scope(
             "INSERT OR REPLACE INTO cash_scope(record_id, payload_json) VALUES (?, ?)",
             (scope.scope_hash, json.dumps(state["cash_scope"], ensure_ascii=False, default=list)),
         )
+    if state.get("period_check") and state.get("out_of_period_entries"):
+        state["period_check"] = split_out_of_period(
+            [_entry_from_dict(item) for item in state["out_of_period_entries"]],
+            str(state["period_check"]["period_end"]),
+            scope.included_keys,
+        )[2]
     state["stage"] = "cash_scope_confirmed"
     _save_state(run_dir, state)
     return StageResult(str(state["run_id"]), Path(run_dir), "cash_scope", "completed", "执行自动分类")
@@ -2156,30 +2459,50 @@ def scan_accounts(run_dir: Path) -> dict[str, object]:
             if relevant:
                 task["company_notes"] = relevant
         tasks.append(task)
+    prior_dictionary = state.get("account_dictionary")
+    prior_dictionary = prior_dictionary if isinstance(prior_dictionary, Mapping) else {}
+    task_ids_now = {task["task_id"] for task in tasks}
+    prior_task_results = {
+        str(item["task_id"]): item
+        for item in prior_dictionary.get("valid_results", ())
+        if isinstance(item, Mapping)
+        and item.get("task_id")
+        and str(item["task_id"]) in task_ids_now
+    }
+    pending_tasks = [
+        task for task in tasks if task["task_id"] not in prior_task_results
+    ]
+    all_valid = [*valid, *prior_task_results.values()]
+    prior_locations = prior_dictionary.get("import_locations", {})
+    kept_locations = (
+        {str(k): v for k, v in prior_locations.items() if str(k) in task_ids_now}
+        if isinstance(prior_locations, Mapping) else {}
+    )
     state["account_dictionary"] = {
         "schema_version": "2.0.0",
         "tasks": tasks,
         "base_results": base_results,
-        "valid_results": valid,
-        "missing_ids": [task["task_id"] for task in tasks],
+        "valid_results": all_valid,
+        "missing_ids": [task["task_id"] for task in pending_tasks],
+        "import_locations": kept_locations,
         "coverage": _account_dictionary_coverage(components, analyses),
     }
-    state["account_dictionary_completed"] = not tasks
-    if tasks:
-        _write_dictionary_batches(run_dir, tasks)
+    state["account_dictionary_completed"] = not pending_tasks
+    if pending_tasks:
+        _write_dictionary_batches(run_dir, pending_tasks)
         state["stage"] = "waiting_dictionary"
     else:
         state["stage"] = "dictionary_completed"
         _write_dictionary_doc(
             run_dir,
-            valid,
+            all_valid,
             state.get("company_notes", ()),
             state["account_dictionary"]["coverage"],
         )
     _save_state(run_dir, state)
     return {
-        "status": "待科目语义确认" if tasks else "科目语义已齐备",
-        "missing": len(tasks),
+        "status": "待科目语义确认" if pending_tasks else "科目语义已齐备",
+        "missing": len(pending_tasks),
     }
 
 
@@ -2381,79 +2704,79 @@ def import_dictionary_results(run_dir: Path, result_path: Path) -> dict[str, obj
         str(item["account"]): item for item in pending.get("base_results", ())
     }
     rules = load_account_semantic_rules(PROJECT_ROOT)
-    valid = list(pending.get("valid_results", ()))
+    prior_valid = list(pending.get("valid_results", ()))
+    base_valid = [item for item in prior_valid if not item.get("task_id")]
+    task_valid = {str(item["task_id"]): item for item in prior_valid if item.get("task_id")}
+    locations = dict(pending.get("import_locations", {}))
+    rows, errors = _read_jsonl_records(result_path)
     seen: set[str] = set()
-    missing: list[str] = []
     allowed_fields = {"task_id", "account", "node_concepts", "relations"}
-    with Path(result_path).open("r", encoding="utf-8-sig") as source:
-        for raw in source:
-            if not raw.strip():
-                continue
-            record = json.loads(raw)
-            task_id = str(record.get("task_id", ""))
-            task = expected_by_id.get(task_id)
-            if task is None or task_id in seen:
-                if task_id:
-                    missing.append(task_id)
-                continue
-            if set(record).difference(allowed_fields):
-                forbidden = set(record).difference(allowed_fields)
-                if forbidden.intersection(
-                    {
-                        "item_id",
-                        "candidate_item_ids",
-                        "inflow_item_id",
-                        "outflow_item_id",
-                        "confidence",
-                        "quality",
-                        "score",
-                        "materiality",
-                        "action",
-                    }
-                ):
-                    raise ValueError("科目路径Agent不得返回项目、质量或分数")
-                missing.append(task_id)
-                continue
-            account = str(record.get("account", ""))
-            if account != str(task["account"]) or account not in base_by_account:
-                missing.append(task_id)
-                continue
+    for line_no, record in rows:
+        task_id = str(record.get("task_id", ""))
+        task = expected_by_id.get(task_id)
+        if task is None:
+            errors.append(_row_error(line_no, task_id, f"任务编号不属于当前科目语义待办：{task_id or '空'}", "只提交当前scan-accounts任务清单中的task_id"))
+            continue
+        if task_id in seen:
+            errors.append(_row_error(line_no, task_id, "同一导入文件重复提交该科目任务", f"同一task_id仅保留一条有效记录，可定位任务：{task_id}"))
+            continue
+        seen.add(task_id)
+        extra = set(record).difference(allowed_fields)
+        if extra:
+            if extra.intersection({"item_id", "candidate_item_ids", "inflow_item_id", "outflow_item_id", "confidence", "quality", "score", "materiality", "action"}):
+                raise ValueError("科目路径Agent不得返回项目、质量或分数")
+            errors.append(_row_error(line_no, task_id, f"包含未允许字段：{'、'.join(sorted(extra))}", "仅保留task_id、account、node_concepts、relations"))
+            continue
+        if task_id in task_valid:
+            errors.append(_row_error(line_no, task_id, f"科目任务已有已接受结果，不属于当前待办补交范围：{task_id}", "仅提交当前missing_ids中的待办科目任务"))
+            continue
+        account = str(record.get("account", ""))
+        if account != str(task["account"]) or account not in base_by_account:
+            errors.append(_row_error(line_no, task_id, f"account与任务科目不一致：{account}（应为{task['account']}）", "按该task_id对应的完整科目路径填写account"))
+            continue
+        try:
             base = _account_path_result_from_dict(base_by_account[account])
             merged = merge_account_agent_concepts(base, record, rules)
-            metadata = {
-                key: value
-                for key, value in base_by_account[account].items()
-                if key
-                in {
-                    "original_path",
-                    "original_paths",
-                    "customer_level1",
-                    "standard_level1",
-                }
-            }
-            valid.append({**_account_path_result_to_dict(merged), **metadata})
-            seen.add(task_id)
-    missing.extend(task_id for task_id in expected_by_id if task_id not in seen)
+        except ValueError as exc:
+            if "不得返回项目、质量或分数" in str(exc):
+                raise
+            errors.append(_row_error(line_no, task_id, str(exc), "只补未识别层级；节点文字与原文片段须回指原科目，概念和关系须在允许集合内"))
+            continue
+        except (TypeError, KeyError) as exc:
+            errors.append(_row_error(line_no, task_id, f"节点概念或关系格式错误：{exc}", "node_concepts与relations使用字段完整的对象数组"))
+            continue
+        metadata = {
+            key: value
+            for key, value in base_by_account[account].items()
+            if key in {"original_path", "original_paths", "customer_level1", "standard_level1"}
+        }
+        entry = {"task_id": task_id, **_account_path_result_to_dict(merged), **metadata}
+        if task_id in task_valid and task_valid[task_id] != entry:
+            errors.append(_row_error(line_no, task_id, "与已导入的科目语义结果冲突，拒绝重写", "保留首次有效结果；不要对已完成任务提交不同结论"))
+            continue
+        task_valid[task_id] = entry
+        locations[task_id] = {"line": line_no, "file": Path(result_path).name}
+
+    valid = [*base_valid, *task_valid.values()]
+    missing = sorted(task_id for task_id in expected_by_id if task_id not in task_valid)
+    pending["valid_results"] = valid
+    pending["missing_ids"] = missing
+    pending["import_locations"] = locations
+    state["account_dictionary"] = pending
     if missing:
-        return {"status": "AI 未完成", "missing_ids": sorted(set(missing))}
+        _save_state(run_dir, state)
+        return {"status": "AI 未完成", "missing_ids": missing, "errors": errors, "error_count": len(errors)}
     entries = _standardized_entries_from_state(state)
     components = _semantic_components_after_component_build(state, entries)
     final_results = tuple(_account_path_result_from_dict(item) for item in valid)
     coverage = _account_dictionary_coverage(components, final_results)
-    pending["valid_results"] = valid
-    pending["missing_ids"] = []
     pending["coverage"] = coverage
-    state["account_dictionary"] = pending
+    pending["missing_ids"] = []
     state["account_dictionary_completed"] = True
     state["stage"] = "dictionary_completed"
-    _write_dictionary_doc(
-        run_dir,
-        valid,
-        state.get("company_notes", ()),
-        coverage,
-    )
+    _write_dictionary_doc(run_dir, valid, state.get("company_notes", ()), coverage)
     _save_state(run_dir, state)
-    return {"status": "科目语义已导入", "count": len(valid)}
+    return {"status": "科目语义已导入", "count": len(valid), "missing_ids": [], "errors": errors, "error_count": len(errors)}
 
 
 def import_summary_results(run_dir: Path, result_path: Path) -> dict[str, object]:
@@ -2471,25 +2794,47 @@ def import_summary_results(run_dir: Path, result_path: Path) -> dict[str, object
             _summary_result_from_dict(item) for item in pending.get("results", ())
         )
     }
+    prior_done_task_ids = {
+        task_id
+        for task_id, task in expected.items()
+        if results.get(str(task["summary"])) is not None
+        and results[str(task["summary"])].status in {"agent_complete", "agent_insufficient"}
+    }
     seen: set[str] = set()
-    with Path(result_path).open("r", encoding="utf-8-sig") as source:
-        for raw in source:
-            if not raw.strip():
-                continue
-            record = json.loads(raw)
-            task_id = str(record.get("task_id", ""))
-            task = expected.get(task_id)
-            if task is None:
-                raise ValueError(f"Agent结果任务编号不属于当前运行：{task_id}")
-            if task_id in seen:
-                raise ValueError(f"同一导入文件包含重复摘要任务：{task_id}")
-            seen.add(task_id)
+    locations = dict(pending.get("import_locations", {}))
+    rows, errors = _read_jsonl_records(result_path)
+    for line_no, record in rows:
+        task_id = str(record.get("task_id", ""))
+        task = expected.get(task_id)
+        if task is None:
+            errors.append(_row_error(line_no, task_id, f"Agent结果任务编号不属于当前运行：{task_id or '空'}", "仅提交当前摘要待判断清单中的task_id"))
+            continue
+        if task_id in prior_done_task_ids:
+            if task_id not in seen:
+                seen.add(task_id)
+                errors.append(_row_error(line_no, task_id, f"摘要任务已有已接受结果，不属于当前待办补交范围：{task_id}", "仅提交当前missing_ids中的待办摘要任务"))
+            continue
+        if task_id in seen:
+            errors.append(_row_error(line_no, task_id, f"同一导入文件包含重复摘要任务：{task_id}", "每个task_id仅提交一条结果，重复或冲突行不会覆盖已接受结果"))
+            continue
+        seen.add(task_id)
+        try:
             base = analyze_summary(str(task["summary"]), rules)
             merged = merge_summary_agent_slots(base, record, rules)
-            previous = results.get(merged.summary)
-            if previous is not None and previous.status == "agent_complete" and previous != merged:
-                raise ValueError(f"摘要任务存在相互冲突的重复结果：{task_id}")
-            results[merged.summary] = merged
+        except ValueError as exc:
+            if "不得返回" in str(exc):
+                raise
+            errors.append(_row_error(line_no, task_id, str(exc), "按该任务未决槽位与原文半开区间修正；确实无法解释时返回outcome=source_insufficient且spans=[]"))
+            continue
+        except (TypeError, KeyError) as exc:
+            errors.append(_row_error(line_no, task_id, f"槽位字段格式错误：{exc}", "spans中每项提供合法的slot、value、text、start、end"))
+            continue
+        previous = results.get(merged.summary)
+        if previous is not None and previous.status in {"agent_complete", "agent_insufficient"} and previous != merged:
+            errors.append(_row_error(line_no, task_id, f"摘要任务存在相互冲突的重复结果，拒绝重写：{task_id}", "保留已接受的摘要结果；如需更正请先核对未决任务范围"))
+            continue
+        results[merged.summary] = merged
+        locations[task_id] = {"line": line_no, "file": Path(result_path).name}
 
     missing = sorted(
         task_id
@@ -2504,10 +2849,11 @@ def import_summary_results(run_dir: Path, result_path: Path) -> dict[str, object
         for result in sorted(results.values(), key=lambda item: item.summary)
     ]
     pending["missing_ids"] = missing
+    pending["import_locations"] = locations
     state["summary_semantics"] = pending
     if missing:
         _save_state(run_dir, state)
-        return {"status": "AI 未完成", "missing_ids": missing}
+        return {"status": "AI 未完成", "missing_ids": missing, "errors": errors, "error_count": len(errors)}
 
     ordered = tuple(sorted(results.values(), key=lambda item: item.summary))
     validate_summary_batch(
@@ -2518,7 +2864,7 @@ def import_summary_results(run_dir: Path, result_path: Path) -> dict[str, object
     state["summary_semantics_version"] = str(rules["schema_version"])
     state["stage"] = "summary_semantics_completed"
     _save_state(run_dir, state)
-    return {"status": "摘要语义已导入", "count": len(ordered)}
+    return {"status": "摘要语义已导入", "count": len(ordered), "missing_ids": [], "errors": errors, "error_count": len(errors)}
 
 
 def _structure_ai_task_from_dict(payload: Mapping[str, object]) -> StructureAITask:
@@ -2547,26 +2893,51 @@ def import_component_structure_ai_results(
     )
     if not tasks:
         raise RuntimeError("当前没有待完成的业务组成AI任务")
-    payloads = []
-    with Path(result_path).open("r", encoding="utf-8-sig") as source:
-        for line in source:
-            if line.strip():
-                payloads.append(json.loads(line))
     active_task_ids = {task.task_id for task in tasks}
+    task_by_id = {task.task_id: task for task in tasks}
     prior_payloads = [item for item in state.get("component_structure_ai_results", ())
                       if item["task_id"] in active_task_ids]
+    prior_by_id = {str(item["task_id"]): item for item in prior_payloads}
+    rows, errors = _read_jsonl_records(result_path)
+    seen: set[str] = set()
+    new_payloads: list[dict[str, object]] = []
+    lines_by_task: dict[str, list[tuple[int, dict[str, object]]]] = {}
+    for line_no, record in rows:
+        task_id = str(record.get("task_id", ""))
+        if task_id not in active_task_ids:
+            errors.append(_row_error(line_no, task_id, f"结构任务编号不属于当前待办：{task_id or '空'}", "仅提交当前业务组成AI任务的task_id"))
+            continue
+        if task_id in seen:
+            errors.append(_row_error(line_no, task_id, "同一导入文件重复提交结构任务", "同一task_id仅保留一条有效结果，重复行已忽略"))
+            continue
+        seen.add(task_id)
+        if task_id in prior_by_id:
+            if _structure_business_key(record) == _structure_business_key(prior_by_id[task_id]):
+                continue
+            errors.append(_row_error(line_no, task_id, "与已导入的结构AI结果冲突，拒绝覆盖", "保留首次有效结果，不要重写已接受任务"))
+            continue
+        new_payloads.append(record)
+        lines_by_task.setdefault(task_id, []).append((line_no, record))
     validation = validate_structure_ai_results(
         tasks,
-        (*prior_payloads, *payloads),
+        (*prior_payloads, *new_payloads),
     )
+    now_iso = datetime.now(timezone.utc).isoformat()
     terminal = _register_ai_technical_attempts(
         state,
-        payloads,
+        new_payloads,
         validation.invalid_ids,
-        validation.duplicate_ids,
-        validation.missing_ids,
+        (),
+        (),
         state_prefix="component_structure_ai",
+        allowed_ids=active_task_ids,
+        received_at=now_iso,
+        task_rounds={task.task_id: task.review_round for task in tasks},
     )
+    for task_id in validation.invalid_ids:
+        for line_no, record in lines_by_task.get(task_id, ()):
+            reason, action = explain_structure_ai_failure(task_by_id[task_id], record)
+            errors.append(_row_error(line_no, task_id, reason, action))
     pending = tuple(
         task_id for task_id in validation.missing_ids if task_id not in terminal
     )
@@ -2584,6 +2955,7 @@ def import_component_structure_ai_results(
         "invalid_ids": blocking_invalid,
         "duplicate_ids": blocking_duplicates,
         "terminal_failure_ids": tuple(sorted(terminal)),
+        "errors": errors,
     }
     if pending or blocking_invalid or blocking_duplicates:
         state["stage"] = "waiting_component_structure_ai"
@@ -2593,6 +2965,8 @@ def import_component_structure_ai_results(
             "missing_ids": pending,
             "invalid_ids": blocking_invalid,
             "terminal_failure_ids": tuple(sorted(terminal)),
+            "errors": errors,
+            "error_count": len(errors),
         }
 
     tasks_by_voucher: dict[str, list[StructureAITask]] = {}
@@ -2843,12 +3217,30 @@ def run_classification(run_dir: Path) -> ClassificationStageResult:
     _assert_inputs_unchanged(state)
     entries = _standardized_entries_from_state(state)
     if "classification_summary" in state:
+        assert_decision_store_consistent(run_dir, state, allow_finalized_recovery=True)
+        _assert_period_consistent(state)
+        _assert_ai_evidence_consistent(state)
         return _result_from_classification(state, run_dir)
     if "cash_scope" not in state:
         raise RuntimeError("请确认现金范围后继续")
     balances = state.get("cash_balances", {})
-    if not all(balances.get(key) is not None for key in ("opening_cent", "closing_cent", "fx_cent")):
-        raise RuntimeError("请先补充期初、期末现金余额和汇率影响后再分类")
+    missing_labels = [
+        label
+        for key, label in (
+            ("opening_cent", "期初现金及现金等价物余额"),
+            ("closing_cent", "期末现金及现金等价物余额"),
+            ("fx_cent", "汇率影响"),
+        )
+        if balances.get(key) is None
+    ]
+    if missing_labels:
+        raise RuntimeError(
+            f"现金基础资料缺少{'、'.join(missing_labels)}，请补充缺失项后再分类"
+            "（补充期初、期末现金余额和汇率影响）"
+        )
+    net_cash = balances.get("net_cash_cent")
+    opening_cent = int(balances["opening_cent"])
+    closing_cent = int(balances["closing_cent"])
     scope = _scope_from_dict(state["cash_scope"])
     entries_by_file: dict[str, list[NormalizedEntry]] = {}
     for entry in entries:
@@ -2868,12 +3260,62 @@ def run_classification(run_dir: Path) -> ClassificationStageResult:
     rough = compute_rough_reconciliation(
         entries,
         profiles,
-        int(balances["opening_cent"]),
-        int(balances["closing_cent"]),
+        opening_cent,
+        closing_cent,
         int(balances["fx_cent"]),
+        cash_scope_keys=scope.included_keys,
     )
     state["rough_reconciliation"] = asdict(rough)
     state["single_sided_file_ids"] = sorted(single_sided_file_ids)
+    rough_issues = [
+        item
+        for item in state.get("normalization_issues", ())
+        if item.get("code") not in ("ROUGH_RECONCILIATION", "NET_CASH_CHECK")
+    ]
+    if net_cash is not None:
+        net_difference = int(net_cash) - (closing_cent - opening_cent)
+        state["net_cash_check"] = {
+            "net_cash_cent": int(net_cash),
+            "closing_minus_opening_cent": closing_cent - opening_cent,
+            "difference_cent": net_difference,
+        }
+        if net_difference:
+            rough_issues.append(
+                {
+                    "file_id": "",
+                    "file": "",
+                    "sheet": "",
+                    "cell": "",
+                    "kind": "提示",
+                    "code": "NET_CASH_CHECK",
+                    "message": (
+                        f"现金净增加额（{int(net_cash) / 100:.2f} 元）与期末减期初"
+                        f"（{(closing_cent - opening_cent) / 100:.2f} 元）相差 "
+                        f"{net_difference / 100:.2f} 元；保留原值与差异来源提示、不倒挤。"
+                    ),
+                }
+            )
+    else:
+        state.pop("net_cash_check", None)
+    if rough.applicable and rough.difference_cent:
+        rough_issues.append(
+            {
+                "file_id": "",
+                "file": "",
+                "sheet": "",
+                "cell": "",
+                "kind": "提示",
+                "code": "ROUGH_RECONCILIATION",
+                "message": (
+                    f"粗勾稽差异提示（{rough.check_basis}）：实际现金净变动 "
+                    f"{rough.detail_sum_cent / 100:.2f} 元，期末-期初-汇率影响 "
+                    f"{rough.expected_cent / 100:.2f} 元，差异 {rough.difference_cent / 100:.2f} 元。"
+                    "仅留痕提示、不强行调平，未自动摊入任何项目；请先核对现金范围、现金行清理、"
+                    "期间外分录及期初期末余额基础资料后再采信分类结果。"
+                ),
+            }
+        )
+    state["normalization_issues"] = rough_issues
     _write_trace_jsonl(run_dir, "粗勾稽留痕.jsonl", (asdict(rough),))
     cleanup_requests = find_cash_row_cleanup_requests(entries, scope)
     if cleanup_requests:
@@ -3006,11 +3448,19 @@ def run_classification(run_dir: Path) -> ClassificationStageResult:
             request for request in requests
             if not request["candidate_plans"] and not request["candidate_entry_id_combinations"]
         ])
-        for batch_number in range(0, len(structure_tasks), 25):
+        accepted_structure_ids = {
+            str(item["task_id"])
+            for item in state.get("component_structure_ai_results", ())
+            if isinstance(item, Mapping) and item.get("task_id")
+        }
+        pending_structure_tasks = [
+            task for task in structure_tasks if task.task_id not in accepted_structure_ids
+        ]
+        for batch_number in range(0, len(pending_structure_tasks), 25):
             _write_trace_jsonl(
                 run_dir,
                 f"业务组成AI请求_第{batch_number // 25 + 1:02d}批.jsonl",
-                structure_tasks[batch_number : batch_number + 25],
+                pending_structure_tasks[batch_number : batch_number + 25],
             )
         _save_state(run_dir, state)
     else:
@@ -3090,15 +3540,30 @@ def run_classification(run_dir: Path) -> ClassificationStageResult:
         )
         prior_semantics = {result.summary: result for result in _summary_semantics_from_state(state).values()}
         semantic_results = tuple(prior_semantics.get(result.summary, result) for result in semantic_results)
-        tasks = tuple(
+        done_summaries = {
+            summary for summary, result in prior_semantics.items()
+            if result.status in {"agent_complete", "agent_insufficient"}
+        }
+        all_tasks = tuple(
             task
             for task in (build_summary_agent_task(result) for result in semantic_results)
             if task is not None
         )
+        tasks = tuple(task for task in all_tasks if str(task["summary"]) not in done_summaries)
+        prior_summary_semantics = state.get("summary_semantics", {})
+        prior_locations = (
+            prior_summary_semantics.get("import_locations", {})
+            if isinstance(prior_summary_semantics, Mapping) else {}
+        )
+        known_tasks = prior_summary_semantics.get("tasks") if isinstance(prior_summary_semantics, Mapping) else None
         state["summary_semantics"] = {
-            "tasks": list(tasks),
+            "tasks": list(known_tasks) if known_tasks else list(all_tasks),
             "results": [_summary_result_to_dict(result) for result in semantic_results],
             "missing_ids": [task["task_id"] for task in tasks],
+            "import_locations": (
+                {str(k): v for k, v in prior_locations.items()}
+                if isinstance(prior_locations, Mapping) else {}
+            ),
         }
         state["summary_semantics_version"] = str(summary_rules["schema_version"])
         state["summary_semantics_completed"] = not tasks
@@ -3200,12 +3665,23 @@ def run_classification(run_dir: Path) -> ClassificationStageResult:
             for d in state["decisions"]
         ) else "waiting_human"
         assert_decision_store_consistent(run_dir, {**state, "stage": cached_stage})
+    _assert_ai_evidence_consistent(state)
+    routing_by_id = {item.component_id: item for item in routing.decisions}
     old_components = {item["component_id"]: _component_from_dict(item) for item in state.get("components", ())}
     old_decisions = {item["component_id"]: _decision_from_dict(item) for item in state.get("decisions", ())}
     reused = {item.component_id for item in components
               if old_components.get(item.component_id) == item
               and item.component_id in old_decisions
-              and "structure_pending" not in item.anomalies}
+              and "structure_pending" not in item.anomalies
+              and (
+                  old_decisions[item.component_id].decision_source == "manual"
+                  or (
+                      old_decisions[item.component_id].decision_action
+                      == routing_by_id[item.component_id].decision_action
+                      and old_decisions[item.component_id].decision_rule_id
+                      == routing_by_id[item.component_id].decision_rule_id
+                  )
+              )}
     decisions = tuple(old_decisions[item.component_id] if item.component_id in reused else item
                       for item in routing.decisions)
     decisions, reversal_links = apply_documented_reversals(
@@ -3215,13 +3691,44 @@ def run_classification(run_dir: Path) -> ClassificationStageResult:
         overall_cent=_materiality_from_state(state).overall_cent,
         policy=_PIPELINE_RULES.special_policy["documented_reversal"],
     )
+    fallback_materiality = _materiality_from_state(state)
+    fallback_leaf_ids = tuple(item.item_id for item in rules.statement_items if item.is_leaf)
+    fallback_directions = {
+        item.item_id: item.normal_direction for item in rules.statement_items if item.is_leaf
+    }
+    fallback_components_by_id = {item.component_id: item for item in components}
+    decisions = tuple(
+        apply_blank_original_fallback(
+            fallback_components_by_id[item.component_id],
+            item,
+            fallback_materiality,
+            fallback_leaf_ids,
+            fallback_directions,
+        )
+        if item.decision_action == "human_decision"
+        and item.candidate_status != "invalid_input"
+        else item
+        for item in decisions
+    )
     state["documented_reversal_links"] = list(reversal_links)
     _write_trace_jsonl(run_dir, "明确冲销配对留痕.jsonl", reversal_links)
     checked = validate_classification(components, decisions)
     if not checked.valid:
         raise RuntimeError("自动分类不变量失败：" + "；".join(checked.errors))
-    old_tasks = tuple(_ai_task_from_dict(item) for item in state.get("ai_tasks", ())
-                      if item["component_id"] in reused)
+    old_tasks = tuple(
+        replace(
+            task,
+            cash_direction=(
+                task.cash_direction
+                or ("inflow" if task.component_id in fallback_components_by_id
+                    and fallback_components_by_id[task.component_id].cash_delta_cent > 0 else "outflow")
+            ),
+        )
+        for task in (
+            _ai_task_from_dict(item) for item in state.get("ai_tasks", ())
+        )
+        if task.component_id in reused and int(state.get("ai_schema_version", 0)) >= 3
+    )
     tasks = (*old_tasks, *(item for item in routing.ai_tasks if item.component_id not in reused))
     reversed_ids = {str(link["reversal_component_id"]) for link in reversal_links}
     tasks = tuple(task for task in tasks if task.component_id not in reversed_ids)
@@ -3367,11 +3874,14 @@ def run_classification(run_dir: Path) -> ClassificationStageResult:
     state["internal_transfers"] = [asdict(item) for item in build.excluded_internal_transfers]
     state["classification_summary"] = summary
     state["stage"] = summary["status"]
-    for batch_number, batch in enumerate(chunk_ai_tasks(tasks), 1):
-        write_ai_tasks_jsonl(
-            _trace_dir(run_dir) / f"AI复核请求_第{batch_number:02d}批.jsonl",
-            batch,
-        )
+    _write_active_ai_batches(
+        run_dir,
+        state,
+        tasks,
+        reason="初始分类AI任务批次",
+        stem="AI复核请求",
+        initial=True,
+    )
     _write_trace_jsonl(run_dir, "内部划转排除.jsonl", build.excluded_internal_transfers)
     if not has_pending_ai and not has_pending_human and not state.get("component_structure_requests"):
         _prepare_consistency_stage(state, run_dir)
@@ -3445,7 +3955,279 @@ def _build_pending_ai_followups(
                     company_notes,
                 )
             )
-    return tuple(followups)
+    open_by_component: dict[str, tuple[str, ...]] = {}
+    for task in existing_tasks:
+        if task.open_candidate_sources and task.component_id not in open_by_component:
+            open_by_component[task.component_id] = task.open_candidate_sources
+    return tuple(
+        task
+        if task.open_candidate_sources
+        else replace(
+            task,
+            open_candidate_sources=open_by_component.get(task.component_id, ()),
+        )
+        for task in followups
+    )
+
+
+def _row_error(
+    line_no: int,
+    task_id: str,
+    reason: str,
+    action: str,
+) -> dict[str, object]:
+    return {"line": line_no, "task_id": task_id, "reason": reason, "action": action}
+
+
+def _read_jsonl_records(result_path: Path) -> tuple[list[tuple[int, dict[str, object]]], list[dict[str, object]]]:
+    rows: list[tuple[int, dict[str, object]]] = []
+    errors: list[dict[str, object]] = []
+    with Path(result_path).open("r", encoding="utf-8-sig") as source:
+        for line_no, raw in enumerate(source, 1):
+            if not raw.strip():
+                continue
+            try:
+                record = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                errors.append(_row_error(line_no, "", f"JSON解析失败：{exc.msg}", "修正该行为单个合法JSON对象，或移除后单独重发其余行"))
+                continue
+            if not isinstance(record, dict):
+                errors.append(_row_error(line_no, "", "该行不是JSON对象", "每行改为一个包含task_id的JSON对象"))
+                continue
+            rows.append((line_no, record))
+    return rows, errors
+
+
+def _structure_business_key(payload: Mapping[str, object]) -> tuple[object, ...]:
+    raw_selected = payload.get("selected_entry_ids")
+    selected = tuple(str(v) for v in raw_selected) if isinstance(raw_selected, (list, tuple)) else ()
+    return (
+        str(payload.get("task_id", "")), str(payload.get("voucher_key", "")),
+        str(payload.get("review_round", "")), selected,
+        str(payload.get("selected_plan_id", "")), str(payload.get("confidence", "")),
+        str(payload.get("reason", "")).strip(),
+    )
+
+
+def _record_ai_batch_manifest(
+    run_dir: Path,
+    state: dict[str, object],
+    active_files: Sequence[str],
+    task_ids: Sequence[str],
+    *,
+    reason: str,
+    generation: int | None = None,
+    batches: Sequence[Mapping[str, object]] = (),
+    task_batch_ids: Mapping[str, str] | None = None,
+    deferred_task_ids: Sequence[str] = (),
+    signature: str = "",
+    file_sha256: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    prev = state.get("ai_batch_manifest")
+    prev = prev if isinstance(prev, Mapping) else {}
+    old_active = [str(v) for v in prev.get("active_files", ())]
+    active_set = set(str(v) for v in active_files)
+    superseded = [
+        name
+        for name in dict.fromkeys([
+            *(str(v) for v in prev.get("superseded_files", ())),
+            *old_active,
+        ])
+        if name not in active_set
+    ]
+    gen = int(prev.get("generation", 0)) + 1 if generation is None else generation
+    manifest = {
+        "run_id": str(state.get("run_id", "")),
+        "generation": gen,
+        "batch_id": f"{state.get('run_id', 'RUN')}-B{gen:03d}",
+        "reason": reason,
+        "active_files": list(active_files),
+        "task_ids": list(task_ids),
+        "superseded_files": superseded,
+        "batches": [dict(item) for item in batches],
+        "task_batch_ids": dict(task_batch_ids or {}),
+        "deferred_task_ids": list(deferred_task_ids),
+        "signature": signature,
+        "file_sha256": dict(file_sha256 or {}),
+        "protocol_version": AI_REVIEW_ROUND_PROTOCOL_VERSION,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    state["ai_batch_manifest"] = manifest
+    _trace_dir(run_dir).mkdir(parents=True, exist_ok=True)
+    _write_trace_json(run_dir, "AI当前有效批次.json", manifest)
+    return manifest
+
+
+def _ai_round_label(task: AITask) -> str:
+    for slot in ("A", "B", "C"):
+        if f"；独立复核{slot}：" in task.context:
+            return slot
+    return "single"
+
+
+def _select_releasable_ai_tasks(pending_tasks: Sequence[AITask]) -> tuple[AITask, ...]:
+    priorities = {"A": 1, "B": 2, "C": 3}
+    blind_labels = {_ai_round_label(task) for task in pending_tasks} & set(priorities)
+    active_blind = min(blind_labels, key=priorities.get) if blind_labels else ""
+    return tuple(
+        task
+        for task in pending_tasks
+        if _ai_round_label(task) not in priorities or _ai_round_label(task) == active_blind
+    )
+
+
+def _write_active_ai_batches(
+    run_dir: Path,
+    state: dict[str, object],
+    pending_tasks: Sequence[AITask],
+    *,
+    reason: str,
+    stem: str = "AI重发请求",
+    initial: bool = False,
+) -> tuple[str, ...]:
+    releasable = _select_releasable_ai_tasks(pending_tasks)
+    releasable_ids = {task.task_id for task in releasable}
+    deferred_ids = [task.task_id for task in pending_tasks if task.task_id not in releasable_ids]
+    grouped: dict[str, list[AITask]] = {}
+    for task in releasable:
+        grouped.setdefault(_ai_round_label(task), []).append(task)
+    planned: list[tuple[str, tuple[AITask, ...]]] = []
+    for label, group in grouped.items():
+        for chunk in chunk_ai_tasks(group):
+            planned.append((label, tuple(chunk)))
+    active_ids_flat = [task.task_id for _, chunk in planned for task in chunk]
+    signature = hashlib.sha256(
+        json.dumps(
+            {
+                "chunks": [[label, [t.task_id for t in chunk]] for label, chunk in planned],
+                "deferred": deferred_ids,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    prev = state.get("ai_batch_manifest")
+    prev = prev if isinstance(prev, Mapping) else {}
+    if (
+        not initial
+        and prev.get("signature") == signature
+        and list(prev.get("task_ids", ())) == active_ids_flat
+        and all((_trace_dir(run_dir) / str(name)).is_file() for name in prev.get("active_files", ()))
+    ):
+        return tuple(str(v) for v in prev.get("active_files", ()))
+    generation = 1 if initial else int(prev.get("generation", 0)) + 1 if prev else 1
+    run_id = str(state.get("run_id", ""))
+    active_files: list[str] = []
+    batches: list[dict[str, object]] = []
+    task_batch_ids: dict[str, str] = {}
+    for file_number, (label, chunk) in enumerate(planned, 1):
+        filename = (
+            f"{stem}_第{file_number:02d}批.jsonl"
+            if stem == "AI复核请求"
+            else f"{stem}_第{generation:03d}轮_第{file_number:02d}批.jsonl"
+        )
+        file_batch_id = f"{run_id}-B{generation:03d}-{file_number:02d}"
+        write_ai_tasks_jsonl(
+            _trace_dir(run_dir) / filename,
+            chunk,
+            run_id=run_id,
+            batch_id=file_batch_id,
+        )
+        active_files.append(filename)
+        ids = [task.task_id for task in chunk]
+        batches.append({"batch_id": file_batch_id, "round": label, "file": filename, "task_ids": ids})
+        for task_id in ids:
+            task_batch_ids[task_id] = file_batch_id
+    _record_ai_batch_manifest(
+        run_dir,
+        state,
+        active_files,
+        active_ids_flat,
+        reason=reason,
+        generation=generation,
+        batches=batches,
+        task_batch_ids=task_batch_ids,
+        deferred_task_ids=deferred_ids,
+        signature=signature,
+        file_sha256={
+            name: hashlib.sha256((_trace_dir(run_dir) / name).read_bytes()).hexdigest()
+            for name in active_files
+        },
+    )
+    return tuple(active_files)
+
+
+def _load_128k_business_scheduler(run_dir: Path, state: Mapping[str, object]) -> dict:
+    run_dir = Path(run_dir)
+    business_run_id = str(state.get("run_id", "") or "")
+    scheduler_path = _trace_dir(run_dir) / "上下文调度状态.json"
+    if not scheduler_path.is_file():
+        raise RuntimeError(
+            f"当前运行为128K模式但尚未初始化上下文调度，已拦住；请先执行初始化："
+            f"scripts/串行上下文调度.py 初始化 --run-dir \"{run_dir}\" --mode 128K "
+            f"--run-id {business_run_id} --backup-root <BackUp目录>"
+        )
+    scheduler_state = json.loads(scheduler_path.read_text(encoding="utf-8-sig"))
+    if scheduler_state.get("context_mode") != "128K":
+        raise RuntimeError("上下文调度状态不是128K模式，已拦住；请核对运行目录或重新初始化128K调度")
+    bound_run = str(scheduler_state.get("run_id", "") or "")
+    if not bound_run or bound_run != business_run_id:
+        raise RuntimeError(
+            f"128K调度run_id（{bound_run or '未绑定'}）与当前运行run_id（{business_run_id}）不对应，禁止跨运行使用；"
+            f"请核对运行目录并重新执行初始化绑定当前run_id"
+        )
+    return scheduler_state
+
+
+def record_ai_dispatch(
+    run_dir: Path,
+    *,
+    window_id: str,
+    task_ids: Sequence[str],
+    batch_id: str | None = None,
+    session_id: str | None = None,
+    packet_path: str | Path | None = None,
+    run_id: str | None = None,
+) -> dict[str, object]:
+    """记录一次实际派发窗口、批次与任务对应关系，供后续核对执行来源。"""
+    state = _load_state(run_dir)
+    _assert_inputs_unchanged(state)
+    if state.get("context_mode") == "128K":
+        _load_128k_business_scheduler(run_dir, state)
+    if run_id and str(run_id) != str(state.get("run_id", "")):
+        raise ValueError("派发run_id与当前运行不一致")
+    if not str(window_id).strip():
+        raise ValueError("执行窗口标识不能为空")
+    known_ids = {str(item.get("task_id")) for item in state.get("ai_tasks", ()) if isinstance(item, Mapping)}
+    selected = [str(task_id) for task_id in task_ids]
+    if not selected or not set(selected).issubset(known_ids):
+        raise ValueError("派发任务编号不属于当前运行AI任务")
+    manifest = state.get("ai_batch_manifest")
+    manifest = manifest if isinstance(manifest, Mapping) else {}
+    active_batch_ids = {str(item.get("batch_id")) for item in manifest.get("batches", ()) if isinstance(item, Mapping)}
+    if batch_id and batch_id != manifest.get("batch_id") and batch_id not in active_batch_ids:
+        raise RuntimeError("派发batch_id不是当前有效批次，禁止登记")
+    resolved_packet = str(packet_path or "")
+    if not resolved_packet and batch_id:
+        for item in manifest.get("batches", ()):
+            if isinstance(item, Mapping) and item.get("batch_id") == batch_id:
+                resolved_packet = str(_trace_dir(run_dir) / str(item.get("file", "")))
+                break
+    existing = list(state.get("ai_dispatches", ()))
+    record = {
+        "dispatch_id": f"{state.get('run_id', 'RUN')}-D{len(existing) + 1:04d}",
+        "run_id": str(state.get("run_id", "")),
+        "batch_id": str(batch_id or manifest.get("batch_id", "")),
+        "window_id": str(window_id).strip(),
+        "session_id": str(session_id or "").strip(),
+        "task_ids": selected,
+        "review_rounds": sorted({_ai_round_label(task) for task in (_ai_task_from_dict(item) for item in state.get("ai_tasks", ()) if item.get("task_id") in set(selected))}),
+        "packet_path": resolved_packet,
+        "dispatched_at": datetime.now(timezone.utc).isoformat(),
+    }
+    state["ai_dispatches"] = (*existing, record)[-1000:]
+    _save_state(run_dir, state)
+    return record
 
 
 def _register_ai_technical_attempts(
@@ -3456,6 +4238,10 @@ def _register_ai_technical_attempts(
     missing_ids: Sequence[str] = (),
     *,
     state_prefix: str = "ai",
+    allowed_ids: set[str] | None = None,
+    exclude_ids: Sequence[str] = (),
+    received_at: str = "",
+    task_rounds: Mapping[str, str] | None = None,
 ) -> set[str]:
     """记录明确提交但校验失败的任务；第三次失败后形成终态。"""
     attempts = {
@@ -3468,11 +4254,16 @@ def _register_ai_technical_attempts(
         str(task_id)
         for task_id in state.get(f"{state_prefix}_terminal_failure_ids", ())
     }
+    excluded = set(exclude_ids)
     submitted = {
-        str(payload.get("task_id", "")) for payload in payloads if payload.get("task_id")
+        str(payload.get("task_id", "")) for payload in payloads
+        if payload.get("task_id") and str(payload.get("task_id")) not in excluded
     }
+    if allowed_ids is not None:
+        submitted.intersection_update(allowed_ids)
     failed = submitted.intersection({*invalid_ids, *duplicate_ids, *missing_ids})
     failure_log = list(state.get(f"{state_prefix}_technical_failure_log", ()))
+    now_iso = received_at or datetime.now(timezone.utc).isoformat()
     for task_id in sorted(failed):
         if task_id in terminal:
             continue
@@ -3485,6 +4276,8 @@ def _register_ai_technical_attempts(
                 "task_id": task_id,
                 "attempt": attempts[task_id],
                 "status": "无有效结果" if is_terminal else "技术失败，可重试",
+                "received_at": now_iso,
+                "review_round": (task_rounds or {}).get(task_id, ""),
             }
         )
     state[f"{state_prefix}_task_attempts"] = attempts
@@ -3493,15 +4286,24 @@ def _register_ai_technical_attempts(
     return terminal
 
 
-def import_ai_results(run_dir: Path, result_path: Path) -> AIStageResult:
+def import_ai_results(
+    run_dir: Path,
+    result_path: Path,
+    *,
+    run_id: str | None = None,
+    batch_id: str | None = None,
+    execution_windows: Sequence[Mapping[str, object]] | None = None,
+    strict_rounds: bool | None = None,
+) -> AIStageResult:
     state = _load_state(run_dir)
     _assert_inputs_unchanged(state)
     assert_decision_store_consistent(run_dir, state)
-    payloads = []
-    with Path(result_path).open("r", encoding="utf-8-sig") as source:
-        for line in source:
-            if line.strip():
-                payloads.append(json.loads(line))
+    scheduler_path = _trace_dir(run_dir) / "上下文调度状态.json"
+    if scheduler_path.is_file():
+        scheduler_state = json.loads(scheduler_path.read_text(encoding="utf-8-sig"))
+        bound_run = str(scheduler_state.get("run_id", "") or "")
+        if scheduler_state.get("context_mode") == "128K" and bound_run and bound_run != str(state.get("run_id", "")):
+            raise RuntimeError("128K上下文调度run_id与当前运行run_id不匹配，禁止导入混用")
     leaf_ids = {
         item.item_id for item in load_rule_pack(PROJECT_ROOT).statement_items if item.is_leaf
     }
@@ -3511,29 +4313,280 @@ def import_ai_results(run_dir: Path, result_path: Path) -> AIStageResult:
         tasks = tuple(
             _ai_task_from_dict(item) for item in state.get("ai_tasks", ())
         )
+        task_by_id = {task.task_id: task for task in tasks}
+        verified_manifest = assert_ai_batch_manifest_consistent(run_dir, state)
+        manifest = verified_manifest or (
+            state.get("ai_batch_manifest")
+            if isinstance(state.get("ai_batch_manifest"), Mapping) else {}
+        )
+        state_run_id = str(state.get("run_id", ""))
+        batches = [b for b in manifest.get("batches", ()) if isinstance(b, Mapping)]
+        batch_members = {str(b.get("batch_id")): {str(v) for v in b.get("task_ids", ())} for b in batches}
+        top_batch_id = str(manifest.get("batch_id", ""))
+        active_task_ids = {str(v) for v in manifest.get("task_ids", ())}
+        task_batch_ids = {str(k): str(v) for k, v in dict(manifest.get("task_batch_ids", {})).items()}
         prior_results = tuple(
             structured_ai_result_from_mapping(item)
             for item in state.get("structured_ai_validation", {}).get(
                 "valid_results", ()
             )
         )
+        prior_valid_ids = {item.task_id for item in prior_results}
+
+        def _reject_import(message: str) -> AIStageResult:
+            prev_active = tuple(str(v) for v in manifest.get("active_files", ())) if isinstance(manifest, Mapping) else ()
+            return AIStageResult(
+                str(state["run_id"]),
+                Path(run_dir),
+                len(state.get("structured_ai_validation", {}).get("valid_results", ())),
+                len(tasks),
+                "AI 未完成",
+                ({"line": 0, "task_id": "", "reason": message, "action": "核对当前run_id与AI当前有效批次.json后重发"},),
+                (),
+                prev_active,
+            )
+
+        if run_id and str(run_id) != state_run_id:
+            return _reject_import(f"传入run_id与当前运行不一致：{run_id}")
+        if batch_id and batch_id != top_batch_id and batch_id not in batch_members:
+            return _reject_import(f"传入batch_id不是当前有效批次：{batch_id}")
+        active_packet_task_ids: set[str] | None = None
+        if state.get("context_mode") == "128K" and active_task_ids:
+            scheduler_128k = _load_128k_business_scheduler(run_dir, state)
+            active_128k = scheduler_128k.get("active_dispatch")
+            if not isinstance(active_128k, Mapping):
+                raise RuntimeError(
+                    "128K当前存在分类AI任务，导入前须先通过调度脚本开始任务并建立活动调度（当前无活动调度）；"
+                    "如为异常残留请先执行恢复，再开始对应任务后导入"
+                )
+            active_files_128k = {str(v) for v in manifest.get("active_files", ())}
+            raw_packet_128k = Path(str(active_128k.get("packet_path", "") or ""))
+            packet_name_128k = raw_packet_128k.name
+            resolved_packet_128k = raw_packet_128k.resolve()
+            expected_packet_128k = (_trace_dir(run_dir) / packet_name_128k).resolve()
+            file_sha_map = manifest.get("file_sha256")
+            manifest_sha = str(file_sha_map.get(packet_name_128k, "") or "") if isinstance(file_sha_map, Mapping) else ""
+            actual_sha = hashlib.sha256(resolved_packet_128k.read_bytes()).hexdigest() if resolved_packet_128k.is_file() else ""
+            packet_rows = _read_jsonl_records(resolved_packet_128k)[0] if resolved_packet_128k.is_file() else []
+            packet_line_ids = {str(rec.get("task_id", "") or "") for _, rec in packet_rows}
+            batch_ids_128k: set[str] = set()
+            for batch_item in batches:
+                if str(batch_item.get("file", "")) == packet_name_128k:
+                    batch_ids_128k.update(str(v) for v in batch_item.get("task_ids", ()))
+            packet_ids_128k = (packet_line_ids & batch_ids_128k) if batch_ids_128k else packet_line_ids
+            active_packet_task_ids = packet_ids_128k & active_task_ids
+            dispatch_tid = str(active_128k.get("task_id", "") or "")
+            if (
+                packet_name_128k not in active_files_128k
+                or resolved_packet_128k != expected_packet_128k
+                or not actual_sha
+                or actual_sha != str(active_128k.get("packet_sha256", "") or "")
+                or (manifest_sha and actual_sha != manifest_sha)
+                or not active_packet_task_ids
+                or (dispatch_tid in task_by_id and dispatch_tid not in packet_ids_128k)
+            ):
+                raise RuntimeError(
+                    "活动调度与当前有效任务包不对应，禁止导入旧包或非当前放行任务结果；"
+                    "请先恢复当前活动调度，再按 AI当前有效批次.json 重新派发"
+                )
+
+        rows, errors = _read_jsonl_records(result_path)
+        payloads: list[dict[str, object]] = []
+        rows_by_task: dict[str, list[tuple[int, dict[str, object]]]] = {}
+        for line_no, record in rows:
+            task_id = str(record.get("task_id", ""))
+            if task_id not in task_by_id:
+                errors.append(_row_error(line_no, task_id, f"AI任务编号不属于当前运行：{task_id or '空'}", "仅提交当前分类AI待办任务，旧批次任务不要重复混入"))
+                continue
+            if active_packet_task_ids is not None and task_id not in active_packet_task_ids:
+                errors.append(_row_error(line_no, task_id, "任务不属于128K活动调度的本次任务包，禁止混入其他任务结果", "仅提交当前活动调度任务包内的任务结果，其他批次须分别开始调度后导入"))
+                continue
+            record_run = str(record.get("run_id", "") or "")
+            if record_run and record_run != state_run_id:
+                errors.append(_row_error(line_no, task_id, f"结果run_id与当前运行归属不符：{record_run}", "仅提交当前运行的AI结果，旧运行结果不得混入"))
+                continue
+            record_batch = str(record.get("batch_id", "") or "")
+            if record_batch:
+                batch_ok = (record_batch in batch_members and task_id in batch_members[record_batch]) or (
+                    record_batch == top_batch_id and task_id in active_task_ids
+                )
+                if not batch_ok:
+                    errors.append(_row_error(line_no, task_id, "结果batch_id不属于该任务当前有效批次或批次已过期", "从AI当前有效批次.json核对最新batch_id后单独重发"))
+                    continue
+            if batch_id:
+                param_batch_ok = task_id in batch_members.get(str(batch_id), set()) or (
+                    str(batch_id) == top_batch_id and task_id in active_task_ids
+                )
+                if not param_batch_ok:
+                    errors.append(_row_error(line_no, task_id, "任务不属于本次指定导入批次", "仅提交指定batch_id内且属于该批次的任务"))
+                    continue
+            if task_id not in active_task_ids and task_id not in prior_valid_ids:
+                errors.append(_row_error(line_no, task_id, "该任务所属互盲轮次尚未放行或不属于当前有效批次", "先导入前一轮已放行任务，待程序放行当前批次后再提交"))
+                continue
+            payloads.append(record)
+            rows_by_task.setdefault(task_id, []).append((line_no, record))
+        from cashflow_direct.ai_review import _ai_business_key, validate_structured_ai_results
+
+        prior_by_task = {item.task_id: item for item in prior_results}
+        conflict_task_ids = {
+            item.task_id
+            for item in validate_structured_ai_results(tasks, payloads, leaf_ids).valid_results
+            if item.task_id in prior_by_task
+            and _ai_business_key(prior_by_task[item.task_id]) != _ai_business_key(item)
+        }
+        non_conflict_payloads = [
+            record for record in payloads
+            if str(record.get("task_id", "")) not in conflict_task_ids
+        ]
+        if conflict_task_ids and non_conflict_payloads:
+            for task_id in sorted(conflict_task_ids):
+                for line_no, _record in rows_by_task.get(task_id, ()):
+                    errors.append(_row_error(
+                        line_no,
+                        task_id,
+                        f"与已接受结果冲突，该行已隔离且保留原已通过记录：AI任务 {task_id}",
+                        "已通过任务无需重交；只提交当前仍未完成任务的正确结果",
+                    ))
+                rows_by_task.pop(task_id, None)
+            payloads = non_conflict_payloads
         validation = merge_structured_ai_results(
             tasks,
             prior_results,
             payloads,
             leaf_ids,
         )
+        now_iso = datetime.now(timezone.utc).isoformat()
+        prior_proofs = state.get("ai_execution_proofs", {})
+        proofs = dict(prior_proofs) if isinstance(prior_proofs, Mapping) else {}
+        unverified_now: set[str] = set()
+        unverified_errors: list[dict[str, object]] = []
+        incoming_blind = [
+            item for item in validation.valid_results
+            if item.review_round in {"A", "B", "C"}
+            and item.task_id not in prior_valid_ids
+            and item.task_id in rows_by_task
+        ]
+        if incoming_blind:
+            if execution_windows is not None:
+                effective_windows = [dict(w) for w in execution_windows if isinstance(w, Mapping)]
+            else:
+                dispatch_windows: list[dict[str, object]] = []
+                seen_dispatch_keys: set[tuple[str, str, tuple[str, ...]]] = set()
+                for record in state.get("ai_dispatches", ()):
+                    if not isinstance(record, Mapping):
+                        continue
+                    ids = tuple(sorted(str(v) for v in record.get("task_ids", ())))
+                    key = (str(record.get("window_id", "")), str(record.get("session_id", "")), ids)
+                    if key in seen_dispatch_keys:
+                        continue
+                    seen_dispatch_keys.add(key)
+                    dispatch_windows.append({
+                        "window_id": str(record.get("window_id", "")),
+                        "session_id": str(record.get("session_id", "")),
+                        "task_ids": list(ids),
+                        "batch_id": str(record.get("batch_id", "")),
+                    })
+                effective_windows = dispatch_windows
+            active_files = [str(v) for v in manifest.get("active_files", ())]
+            packet_map: dict[str, Path] = {}
+            for item in incoming_blind:
+                found_packet: Path | None = None
+                for batch_item in batches:
+                    if item.task_id in {str(v) for v in batch_item.get("task_ids", ())}:
+                        found_packet = _trace_dir(run_dir) / str(batch_item.get("file"))
+                        break
+                if found_packet is None:
+                    for name in active_files:
+                        candidate = _trace_dir(run_dir) / name
+                        if candidate.is_file() and item.task_id in candidate.read_text(encoding="utf-8-sig"):
+                            found_packet = candidate
+                            break
+                packet_map[item.task_id] = found_packet or (_trace_dir(run_dir) / active_files[0] if active_files else Path(run_dir))
+            result_rows_map = {
+                item.task_id: rows_by_task[item.task_id][0][1] for item in incoming_blind
+            }
+            checked = verify_blind_execution(
+                task_packets=packet_map,
+                result_rows=result_rows_map,
+                result_path=result_path,
+                windows=effective_windows,
+                batch_by_task=task_batch_ids,
+            )
+            prior_business_sessions: dict[tuple[str, str], str] = {}
+            prior_window_rounds: dict[str, set[str]] = {}
+            for tid, p in proofs.items():
+                if tid in task_by_id and isinstance(p, Mapping) and p.get("verified"):
+                    sid = str(p.get("session_id", ""))
+                    wid = str(p.get("window_id", ""))
+                    rnd = str(p.get("review_round", ""))
+                    if sid:
+                        prior_business_sessions[(task_by_id[tid].component_id, sid)] = rnd
+                    if wid:
+                        prior_window_rounds.setdefault(wid, set()).add(rnd)
+            for item in incoming_blind:
+                proof = dict(checked.get(item.task_id, {}))
+                reason = str(proof.get("reason", "未通过执行证明核验"))
+                verified = bool(proof.get("verified"))
+                sid = str(proof.get("session_id", ""))
+                wid = str(proof.get("window_id", ""))
+                if verified:
+                    if (item.component_id, sid) in prior_business_sessions and prior_business_sessions[(item.component_id, sid)] != item.review_round:
+                        verified = False
+                        reason = "同一业务跨互盲轮次使用同一执行会话，不能冒充独立双人"
+                    elif wid in prior_window_rounds and item.review_round not in prior_window_rounds[wid]:
+                        verified = False
+                        reason = "执行窗口已用于其他互盲轮次，前后轮结果不得混用"
+                packet_file = packet_map[item.task_id]
+                line_no = rows_by_task[item.task_id][0][0]
+                if verified and packet_file.is_file():
+                    proofs[item.task_id] = {
+                        "verified": True,
+                        "session_id": sid,
+                        "window_id": wid,
+                        "review_round": item.review_round,
+                        "component_id": item.component_id,
+                        "run_id": state_run_id,
+                        "batch_id": task_batch_ids.get(item.task_id, ""),
+                        "packet_path": str(packet_file),
+                        "packet_sha256": hashlib.sha256(packet_file.read_bytes()).hexdigest(),
+                    }
+                    prior_business_sessions[(item.component_id, sid)] = item.review_round
+                    prior_window_rounds.setdefault(wid, set()).add(item.review_round)
+                else:
+                    unverified_now.add(item.task_id)
+                    unverified_errors.append(_row_error(
+                        line_no,
+                        item.task_id,
+                        f"{reason if not verified else '任务包文件缺失'}；已按无有效复核分级出口处理，不计入互盲票数",
+                        "如需计入票数请在新的独立执行会话按当前放行批次重新读取并直接写入结果；否则沿用系统既定无有效结果出口",
+                    ))
+        state["ai_execution_proofs"] = proofs
+        unverified_all = set(str(v) for v in state.get("ai_unverified_task_ids", ())) | unverified_now
+        state["ai_unverified_task_ids"] = sorted(unverified_all)
+        valid_results_list = tuple(
+            item for item in validation.valid_results if item.task_id not in unverified_now
+        )
+        valid_by_task = {item.task_id: item for item in valid_results_list}
+        effective_missing = tuple(task.task_id for task in tasks if task.task_id not in valid_by_task)
+        task_rounds = {
+            task_id: str(items[0][1].get("review_round", ""))
+            for task_id, items in rows_by_task.items()
+        }
         terminal_failure_ids = _register_ai_technical_attempts(
             state,
             payloads,
             validation.invalid_ids,
             validation.duplicate_ids,
-            validation.missing_ids,
+            tuple(tid for tid in effective_missing if tid not in unverified_all),
+            allowed_ids=set(task_by_id),
+            exclude_ids=tuple(valid_by_task),
+            received_at=now_iso,
+            task_rounds=task_rounds,
         )
         pending_ids = tuple(
             task_id
-            for task_id in validation.missing_ids
-            if task_id not in terminal_failure_ids
+            for task_id in effective_missing
+            if task_id not in terminal_failure_ids and task_id not in unverified_all
         )
         blocking_invalid_ids = tuple(
             task_id
@@ -3548,17 +4601,66 @@ def import_ai_results(run_dir: Path, result_path: Path) -> AIStageResult:
         ai_round_complete = not (
             pending_ids or blocking_invalid_ids or blocking_duplicate_ids
         )
+        invalid_set = set(validation.invalid_ids)
+        duplicate_set = set(validation.duplicate_ids)
+        for task_id in sorted(invalid_set | duplicate_set):
+            entries = rows_by_task.get(task_id, ())
+            for line_no, record in entries:
+                if task_id in invalid_set:
+                    for issue in explain_structured_ai_failure(task_by_id[task_id], record, leaf_ids):
+                        errors.append({**issue, "line": line_no, "task_id": task_id})
+                if task_id in duplicate_set:
+                    errors.append(_row_error(
+                        line_no, task_id,
+                        "同一批次重复提交同一分类任务，重复项不合并",
+                        "同一task_id仅提交一条有效结果；如已有有效结果则直接跳过",
+                    ))
+        errors.extend(unverified_errors)
+
+        receipts = dict(state.get("ai_task_receipts", {}))
+        attempts_now = dict(state.get("ai_task_attempts", {}))
+        for task_id, result in valid_by_task.items():
+            if task_id in prior_valid_ids and receipts.get(task_id) is not None:
+                continue
+            attempt_no = int(attempts_now.get(task_id, 0)) + 1 if task_id not in prior_valid_ids else max(1, int(attempts_now.get(task_id, 0)))
+            receipt = {
+                "run_id": str(state.get("run_id", "")),
+                "task_id": task_id,
+                "received_at": now_iso,
+                "attempt": attempt_no,
+                "review_round": result.review_round,
+                "reviewer_id": result.reviewer_id,
+                "model_id": result.model_id,
+                "batch_id": task_batch_ids.get(task_id, ""),
+                "result_path": str(result_path),
+            }
+            if task_id in proofs and isinstance(proofs[task_id], Mapping) and proofs[task_id].get("verified"):
+                receipt["session_id"] = str(proofs[task_id].get("session_id", ""))
+                receipt["window_id"] = str(proofs[task_id].get("window_id", ""))
+            receipts[task_id] = receipt
+        state["ai_task_receipts"] = receipts
+        prior_validation = state.get("structured_ai_validation", {})
+        old_renames = prior_validation.get("rejected_rename_ids", ()) if isinstance(prior_validation, Mapping) else ()
+        rejected_renames = tuple(sorted({*(str(v) for v in old_renames), *validation.renamed_ids}))
         state["structured_ai_validation"] = {
-            "valid_results": [asdict(item) for item in validation.valid_results],
-            "missing_ids": validation.missing_ids,
+            "valid_results": [asdict(item) for item in valid_results_list],
+            "missing_ids": pending_ids,
             "duplicate_ids": validation.duplicate_ids,
             "invalid_ids": validation.invalid_ids,
             "terminal_failure_ids": tuple(sorted(terminal_failure_ids)),
+            "unverified_ids": tuple(sorted(unverified_all)),
             "status": "AI 已完成" if ai_round_complete else "AI 未完成",
+            "errors": errors,
+            "rejected_rename_ids": rejected_renames,
         }
-        _persist_ai_results(run_dir, "结构化复核", validation.valid_results)
-        _write_trace_jsonl(run_dir, "AI结构化复核结果.jsonl", validation.valid_results)
+        _persist_ai_results(run_dir, "结构化复核", valid_results_list)
+        _write_trace_jsonl(run_dir, "AI结构化复核结果.jsonl", valid_results_list)
         state["classification_summary"]["ai_tasks_missing"] = len(pending_ids)
+        prev_manifest = state.get("ai_batch_manifest")
+        active_batch_files: tuple[str, ...] = (
+            tuple(str(v) for v in prev_manifest.get("active_files", ()))
+            if isinstance(prev_manifest, Mapping) else ()
+        )
         if ai_round_complete:
             rules = load_rule_pack(PROJECT_ROOT)
             item_by_id = rules.item_by_id
@@ -3568,13 +4670,13 @@ def import_ai_results(run_dir: Path, result_path: Path) -> AIStageResult:
             resolved = resolve_structured_ai_results(
                 decisions,
                 tasks,
-                validation.valid_results,
+                valid_results_list,
                 {key: item.name for key, item in item_by_id.items()},
                 {
                     key: item.normal_direction
                     for key, item in item_by_id.items()
                 },
-                failed_task_ids=terminal_failure_ids,
+                failed_task_ids=set(terminal_failure_ids) | set(unverified_all),
                 automatic_change_threshold=int(
                     state["automatic_change_threshold"]
                 ),
@@ -3668,17 +4770,22 @@ def import_ai_results(run_dir: Path, result_path: Path) -> AIStageResult:
                 state["classification_summary"]["ai_tasks_missing"] = len(followups)
                 state["classification_summary"]["status"] = "waiting_ai"
                 state["stage"] = "waiting_ai"
-                for batch_number, batch in enumerate(chunk_ai_tasks(followups), 1):
-                    write_ai_tasks_jsonl(
-                        _trace_dir(run_dir)
-                        / f"AI后续复核请求_第{batch_number:02d}批.jsonl",
-                        batch,
-                    )
+                active_batch_files = _write_active_ai_batches(
+                    run_dir, state, followups,
+                    reason="前序轮次已接受，发放当前后续独立复核任务",
+                    stem="AI后续复核请求",
+                )
                 status = "待AI后续复核"
                 missing_count = len(followups)
             elif all(item.resolved or item.excluded for item in resolved):
+                active_batch_files = _write_active_ai_batches(
+                    run_dir, state, (), reason="本轮分类AI任务已全部处理完毕"
+                )
                 status, missing_count = _prepare_consistency_stage(state, run_dir)
             else:
+                active_batch_files = _write_active_ai_batches(
+                    run_dir, state, (), reason="本轮分类AI任务已全部处理完毕"
+                )
                 state["classification_summary"]["ai_tasks_missing"] = 0
                 state["classification_summary"]["status"] = "waiting_human"
                 state["stage"] = "waiting_human"
@@ -3687,15 +4794,34 @@ def import_ai_results(run_dir: Path, result_path: Path) -> AIStageResult:
         else:
             state["classification_summary"]["status"] = "waiting_ai"
             state["stage"] = "waiting_ai"
+            if set(valid_by_task) - prior_valid_ids:
+                state["ai_no_progress_imports"] = 0
+            else:
+                state["ai_no_progress_imports"] = int(state.get("ai_no_progress_imports", 0) or 0) + 1
+                if state.get("context_mode", "1M") != "128K":
+                    errors.append(_row_error(
+                        0,
+                        "",
+                        f"第 {state['ai_no_progress_imports']} 次无进展导入：空结果、旧结果重复提交或未通过校验，已停止换批，当前有效批次保持不变，不生成新批号也不重新生成后续任务",
+                        "恢复方法：请停止重复提交空包或旧结果；核对 AI当前有效批次.json 与未完成编号，在新的独立执行窗口按当前放行任务生成新结果后再导入，已达三次技术失败的任务按无有效结果出口处理",
+                    ))
+            unfinished_tasks = tuple(task for task in tasks if task.task_id in pending_ids)
+            active_batch_files = _write_active_ai_batches(
+                run_dir, state, unfinished_tasks,
+                reason="部分结果未通过或未提交，仅重发当前未完成项；旧批次文件仅留档勿用",
+            )
             status = "AI 未完成"
             missing_count = len(pending_ids)
         _save_state(run_dir, state)
         return AIStageResult(
             str(state["run_id"]),
             Path(run_dir),
-            len(validation.valid_results),
+            len(valid_results_list),
             missing_count,
             status,
+            tuple(errors),
+            tuple(sorted(invalid_set | duplicate_set | unverified_now)),
+            active_batch_files,
         )
 
 
@@ -3945,7 +5071,20 @@ def finalize_run(run_dir: Path, *, diagnostic_only: bool = False) -> FinalizeRes
             for component in state.get("components", ())
         ):
             raise RuntimeError("未确定业务结构的现金被错误列入已决定项目")
-    if not diagnostic_only and state.get("overall_status") and state.get("workbook_path"):
+    if "classification_summary" not in state:
+        raise RuntimeError("请先完成自动分类")
+    if int(state["classification_summary"]["ai_tasks_missing"]) > 0:
+        raise RuntimeError("AI 复核尚未逐编号完成，不能生成最终结果")
+    _assert_period_consistent(state)
+    _assert_ai_evidence_consistent(state, require_all_tasks=True)
+    assert_ai_batch_manifest_consistent(run_dir, state)
+    if (
+        not diagnostic_only
+        and state.get("overall_status")
+        and state.get("workbook_path")
+        and not state.get("mapping_questions")
+        and not state.get("account_mapping_questions")
+    ):
         existing_output = Path(str(state["workbook_path"]))
         if existing_output.is_file():
             try:
@@ -3973,10 +5112,6 @@ def finalize_run(run_dir: Path, *, diagnostic_only: bool = False) -> FinalizeRes
                 )
             except Exception as error:
                 state["recovery_note"] = f"原结果文件无法打开，已改为重建：{error}"
-    if "classification_summary" not in state:
-        raise RuntimeError("请先完成自动分类")
-    if int(state["classification_summary"]["ai_tasks_missing"]) > 0:
-        raise RuntimeError("AI 复核尚未逐编号完成，不能生成最终结果")
 
     components = tuple(_component_from_dict(item) for item in state["components"])
     decisions = tuple(_decision_from_dict(item) for item in state["decisions"])

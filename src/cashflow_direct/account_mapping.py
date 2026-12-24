@@ -77,6 +77,25 @@ def extract_original_level1(account_path: str) -> str:
     return _CODE_PREFIX.sub("", levels[0]).strip()
 
 
+def combine_account_path(level1: str, account_name: str) -> str:
+    clean_level1 = extract_original_level1(level1) if level1.strip() else ""
+    detail = account_name.strip()
+    if not clean_level1 or not detail:
+        return detail or clean_level1
+    levels = split_account_levels(detail)
+    root = extract_original_level1(detail)
+    if len(levels) >= 2:
+        if root != clean_level1:
+            raise ValueError(
+                f"明确一级科目“{level1.strip()}”与完整路径“{detail}”的一级科目“{root}”矛盾"
+            )
+        return detail
+    if root == clean_level1 or detail == clean_level1:
+        return detail
+    leaf = detail.strip("/_\\")
+    return f"{clean_level1}_{leaf}" if leaf else clean_level1
+
+
 def build_account_mappings(
     account_paths: Sequence[str],
     baseline: Sequence[StandardAccount],

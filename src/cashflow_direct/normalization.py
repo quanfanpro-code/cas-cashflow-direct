@@ -13,6 +13,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import range_boundaries
 
 from cashflow_direct.models import EvidenceProfile, NormalizedEntry, SourceLocator
+from cashflow_direct.account_mapping import combine_account_path, extract_original_level1
 from cashflow_direct.money import stable_id, yuan_to_cent
 from cashflow_direct.rule_registry import default_rule_registry
 from cashflow_direct.semantic_mapping import DatasetMapping
@@ -165,6 +166,7 @@ def normalize_dataset(path: Path, file_id: str, mapping: DatasetMapping) -> Norm
                 for column_index in range(min_col, max_col + 1):
                     merged_values[(row_index, column_index)] = anchor
         previous_voucher_date = previous_voucher_no = ""
+        code_level1_sources: dict[tuple[str, str], tuple[str, str, str]] = {}
         for row_number, row in enumerate(
             worksheet.iter_rows(min_row=mapping.header_row_end + 1, values_only=True),
             mapping.header_row_end + 1,
@@ -239,8 +241,42 @@ def normalize_dataset(path: Path, file_id: str, mapping: DatasetMapping) -> Norm
                     )
                     continue
 
-            account = _text(_cell_value(tuple(row), mapping, "account_name"))
+            raw_account = _text(_cell_value(tuple(row), mapping, "account_name"))
+            level1_raw = _text(_cell_value(tuple(row), mapping, "account_level1"))
+            level1_name = extract_original_level1(level1_raw) if level1_raw else ""
             account_code = _text(_cell_value(tuple(row), mapping, "account_code"))
+            level1_code = _text(_cell_value(tuple(row), mapping, "account_level1_code"))
+            account = raw_account or level1_name
+            if level1_name and raw_account:
+                try:
+                    account = combine_account_path(level1_raw, raw_account)
+                except ValueError as error:
+                    name_column = mapping.role_to_column.get("account_name")
+                    name_col_index = 1 if name_column is None else name_column.column_index
+                    cell_ref = f"{get_column_letter(name_col_index)}{row_number}"
+                    errors.append(
+                        RowError(
+                            _error_locator(file_id, worksheet.title, row_number, name_col_index),
+                            f"{error}（{worksheet.title}!{cell_ref}）",
+                        )
+                    )
+            level1_root = extract_original_level1(account)
+            for code_role, code_value in (("account_code", account_code), ("account_level1_code", level1_code)):
+                code_column = mapping.role_to_column.get(code_role)
+                if not code_value or not level1_root or code_column is None:
+                    continue
+                key = (code_role, code_value)
+                cell_ref = f"{get_column_letter(code_column.column_index)}{row_number}"
+                previous = code_level1_sources.get(key)
+                if previous is None:
+                    code_level1_sources[key] = (level1_root, worksheet.title, cell_ref)
+                elif previous[0] != level1_root:
+                    errors.append(
+                        RowError(
+                            _error_locator(file_id, worksheet.title, row_number, code_column.column_index),
+                            f"科目编码“{code_value}”对应关系冲突：{previous[0]}（{previous[1]}!{previous[2]}）与{level1_root}（{worksheet.title}!{cell_ref}）",
+                        )
+                    )
             counterpart_raw = _text(
                 _cell_value(tuple(row), mapping, "counterpart_name")
             )
@@ -279,7 +315,7 @@ def normalize_dataset(path: Path, file_id: str, mapping: DatasetMapping) -> Norm
                 )
             if not account and not counterpart:
                 input_issues.append("account_path_empty")
-                account_column = mapping.role_to_column.get("account_name")
+                account_column = mapping.role_to_column.get("account_name") or mapping.role_to_column.get("account_level1")
                 warnings.append(
                     RowError(
                         _error_locator(
@@ -326,6 +362,8 @@ def normalize_dataset(path: Path, file_id: str, mapping: DatasetMapping) -> Norm
                     retained_side=retained_side,
                     voucher_word=voucher_word,
                     account_code=account_code,
+                    account_level1=level1_name or extract_original_level1(account),
+                    account_level1_code=level1_code,
                     source_debit_cent=source_money["debit"],
                     source_credit_cent=source_money["credit"],
                     source_flow_amount_cent=source_money["flow_amount"],

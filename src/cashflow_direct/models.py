@@ -49,6 +49,8 @@ class NormalizedEntry:
     original_account_name: str = ""
     original_counterpart_name: str = ""
     source_row_hash: str = ""
+    account_level1: str = ""
+    account_level1_code: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -176,6 +178,8 @@ class AITask:
     candidate_item_ids: tuple[str, ...] = ()
     summary_candidate_item_ids: tuple[str, ...] | None = None
     account_path_candidate_item_ids: tuple[str, ...] | None = None
+    cash_direction: str = ""
+    open_candidate_sources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

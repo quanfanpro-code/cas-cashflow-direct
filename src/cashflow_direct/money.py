@@ -8,8 +8,8 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 CENT = Decimal("0.01")
 
 
-def yuan_to_cent(value: object) -> int:
-    """把人民币元严格转换为整数分。"""
+def yuan_to_cent(value: object, unit_multiplier: int = 1) -> int:
+    """把指定单位（默认人民币元）金额先精确换算再严格舍入为整数分。"""
     if value is None or isinstance(value, bool):
         raise ValueError(f"金额无效：{value!r}")
     if isinstance(value, float) and not math.isfinite(value):
@@ -24,7 +24,7 @@ def yuan_to_cent(value: object) -> int:
     if not text:
         raise ValueError(f"金额无效：{value!r}")
     try:
-        amount = Decimal(text)
+        amount = Decimal(text) * unit_multiplier
         if not amount.is_finite():
             raise ValueError
         return int(amount.quantize(CENT, rounding=ROUND_HALF_UP) * 100)

@@ -14,6 +14,7 @@ COMPANY_NOTES_VERSION = "2026-08-22-scoped-versioned-notes-v2"
 SUMMARY_SEMANTICS_VERSION = "2026-08-24-unexplained-summary-v5"
 MATERIALITY_VERSION = "2026-08-23-single-item-only-v2"
 FORCED_CHECKS_VERSION = "2026-08-24-vat-companion-v2"
+AI_REVIEW_ROUND_PROTOCOL_VERSION = "2026-12-24-blind-round-v2"
 
 
 def _combined_sha256(paths: tuple[Path, ...]) -> str:

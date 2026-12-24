@@ -381,9 +381,13 @@ def test_confirmed_history_survives_ai_review_of_a_generic_payment(tmp_path):
          "review_round": round_name, "reviewer_id": f"独立复核{round_name}"}
         for followup, round_name in zip(followups, ("A", "B"), strict=True)
     ]
-    payload = tmp_path / "模拟互盲复核.jsonl"
-    payload.write_text("".join(json.dumps(item, ensure_ascii=False) + "\n" for item in reviews), encoding="utf-8")
-    import_ai_results(run_dir, payload)
+    from tests.互盲合成辅助 import run_with_proof
+    ordered_reviews = sorted(reviews, key=lambda item: item["review_round"])
+    for item in ordered_reviews:
+        single_path = tmp_path / f"模拟互盲复核_{item['review_round']}.jsonl"
+        payload = Path(single_path)
+        payload.write_text(json.dumps(item, ensure_ascii=False) + "\n", encoding="utf-8")
+        run_with_proof(run_dir, payload, [item], work_dir=tmp_path)
     decision = _load_state(run_dir)["decisions"][0]
     assert decision["account_path_quality"] == 45
     assert decision["account_path_candidate_item_ids"] == ["CFI-06"]

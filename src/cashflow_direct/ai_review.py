@@ -121,6 +121,7 @@ class StructuredAIResult:
     model_id: str = ""
     reviewed_at: str = ""
     prior_result_difference: str = ""
+    open_candidate_sources: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +131,7 @@ class StructuredAIValidation:
     duplicate_ids: tuple[str, ...]
     invalid_ids: tuple[str, ...]
     status: str
+    renamed_ids: tuple[str, ...] = ()
 
 
 def structured_ai_result_from_mapping(
@@ -178,6 +180,9 @@ def structured_ai_result_from_mapping(
         model_id=str(payload.get("model_id", "")),
         reviewed_at=str(payload.get("reviewed_at", "")),
         prior_result_difference=str(payload.get("prior_result_difference", "")),
+        open_candidate_sources=tuple(
+            str(value) for value in payload.get("open_candidate_sources", ())
+        ),
     )
 
 
@@ -194,7 +199,11 @@ def build_ai_task(
     company_notes: Sequence[Mapping[str, object]] = (),
 ) -> AITask:
     candidates = tuple(
-        dict.fromkeys(decision.candidate_item_ids or (decision.system_item_id,))
+        value
+        for value in dict.fromkeys(
+            decision.candidate_item_ids or (decision.system_item_id,)
+        )
+        if value
     )
     context = redact_text(
         f"摘要原文：{component.summary}；"
@@ -211,14 +220,81 @@ def build_ai_task(
         summary_candidate_item_ids=(
             candidates
             if decision.summary_candidate_item_ids is None
-            else decision.summary_candidate_item_ids
+            else tuple(decision.summary_candidate_item_ids)
         ),
         account_path_candidate_item_ids=(
             candidates
             if decision.account_path_candidate_item_ids is None
-            else decision.account_path_candidate_item_ids
+            else tuple(decision.account_path_candidate_item_ids)
         ),
+        cash_direction="inflow" if component.cash_delta_cent > 0 else "outflow",
     )
+
+
+_LEAF_ITEM_NAMES_CACHE: dict[str, str] | None = None
+
+
+def _leaf_item_names() -> dict[str, str]:
+    global _LEAF_ITEM_NAMES_CACHE
+    if _LEAF_ITEM_NAMES_CACHE is None:
+        from cashflow_direct.classification import load_rule_pack
+
+        pack = load_rule_pack(Path(__file__).resolve().parents[2])
+        _LEAF_ITEM_NAMES_CACHE = {
+            item.item_id: item.name for item in pack.statement_items if item.is_leaf
+        }
+    return _LEAF_ITEM_NAMES_CACHE
+
+
+def build_ai_review_instructions(task: AITask) -> dict[str, object]:
+    """任务 JSONL 的独立填写说明：只给来源可用范围、收支事实与填法，不进 context。"""
+    names = _leaf_item_names()
+
+    def options(values: tuple[str, ...] | None) -> list[dict[str, str]]:
+        selected = task.candidate_item_ids if values is None else values
+        return [
+            {"item_id": item_id, "item_name": names.get(item_id, "")}
+            for item_id in sorted({value for value in selected if value})
+        ]
+
+    open_labels = [
+        label
+        for key, label in (("summary", "摘要"), ("account_path", "科目路径"))
+        if key in task.open_candidate_sources
+    ]
+    constraints = [
+        "context 只含摘要原文与完整对方科目路径两个来源，basis_text 必须逐字摘自本来源原文，不得照抄字段标签或另一来源文字。",
+        "quality 可填 strong、medium、weak、invalid（或对应质量值 45、25、10、0），程序按原文与事实限分并复算总分；不得自报分数、金额或后续动作。",
+        "classification_facts 写本来源原文支持的具体业务事实（用 维度:具体业务内容 的结构化短语，或与本来源原文有实质重合的业务片段），不能只写项目编号、分数、现金方向、照抄basis_text或无关句子；同一来源只支持多个候选时 quality 只能填 weak，且 candidate_item_ids 列出全部候选。",
+        "两个来源都有效且事实不同才可将 sources_independent 填 true；只有一方有效或双方缺证时填 false。",
+        "除 context、task_id、component_id 外，结果还须带 business_conflict、direction_status（compatible 或 incompatible）、reason、alternative_item_ids、note_ids、review_round、reviewer_id、model_id、带时区 ISO 格式的 reviewed_at、prior_result_difference；摘要与路径字段用 quality/basis_text/classification_facts/conflict 并含 candidate_item_id 或 candidate_item_ids。",
+    ]
+    if open_labels:
+        constraints.append(
+            f"{'、'.join(open_labels)}的可用项目范围属于开放调查范围，仅供核实与提出线索，其 quality 由程序限为 weak；"
+            "没有真实原文依据时按缺证填 invalid，不得把开放范围当成既有证据来取得双强分数。"
+        )
+    return {
+        "原始收付方向": {
+            "inflow": "流入",
+            "outflow": "流出",
+        }.get(task.cash_direction, ""),
+        "开放调查范围来源": open_labels,
+        "摘要可用项目范围": options(task.summary_candidate_item_ids),
+        "科目路径可用项目范围": options(task.account_path_candidate_item_ids),
+        "返回填写约束": constraints,
+        "缺证填法": {
+            "某来源缺证时该来源填写": {
+                "candidate_item_id": "",
+                "candidate_item_ids": [],
+                "quality": "invalid",
+                "basis_text": "",
+                "classification_facts": [],
+                "conflict": False,
+            },
+            "说明": "某来源无真实原文依据时按缺证填写，不得借用另一来源的候选、原文或事实，也不得把开放范围当成证据；双方均缺证时由系统按 0 分与既定行动表、低金额或人工出口处理，仍是合法答复。",
+        },
+    }
 
 
 def build_blind_ai_tasks(
@@ -341,6 +417,175 @@ def _second_review_difference_is_substantive(text: str) -> bool:
     )
 
 
+_GENERIC_FACT_VALUES = frozenset(
+    {
+        "inflow",
+        "outflow",
+        "现金流入",
+        "现金流出",
+        "流入",
+        "流出",
+        "符合准则",
+        "符合规定",
+        "正常业务",
+        "通用依据",
+        "依据充分",
+        "证据充分",
+    }
+)
+_BASIS_LABELS = frozenset(
+    {"摘要原文", "摘要", "完整对方科目路径", "对方科目", "科目路径", "原文"}
+)
+_WEAK_BASIS_TERMS = frozenset({"往来", "款项", "现金", "银行", "费用", "其他"})
+
+
+def _source_original_text(context: str, source: EvidenceSource) -> str | None:
+    if source is EvidenceSource.SUMMARY:
+        for marker in ("摘要原文：", "摘要："):
+            if marker in context and "；完整对方科目路径：" in context:
+                return context.split(marker, 1)[1].split("；完整对方科目路径：", 1)[0]
+        return None
+    if "完整对方科目路径：" in context:
+        return context.split("完整对方科目路径：", 1)[1].split("；", 1)[0]
+    return None
+
+
+def _concrete_facts(facts: Sequence[str]) -> tuple[str, ...]:
+    result: list[str] = []
+    for fact in facts:
+        stripped = fact.strip()
+        value = (stripped.partition(":")[2] if ":" in stripped else stripped).strip()
+        if (
+            not stripped
+            or stripped.startswith("cash_direction:")
+            or value in _GENERIC_FACT_VALUES
+        ):
+            continue
+        if stripped not in result:
+            result.append(stripped)
+    return tuple(result)
+
+
+_NON_FACT_TAGS = frozenset(
+    {
+        "item", "item_id", "candidate", "candidate_item", "candidate_item_id",
+        "score", "review_score", "evidence_score", "quality", "total",
+        "cash_direction",
+    }
+)
+_ITEM_CODE_PATTERN = re.compile(r"^[A-Za-z]{2,}-\d+(?:-\d+)*$")
+_GENERIC_FACT_NORMS = frozenset(
+    re.sub(r"[\s，。；：、,.!！?？（）()《》\[\]【】_\-]+", "", value).lower()
+    for value in _GENERIC_FACT_VALUES
+)
+_CODE_TOKEN_TERMS = frozenset(
+    {
+        "sale", "sales", "collection", "collect", "payment", "pay", "purchase",
+        "operating", "salary", "wage", "receivable", "payable", "receipt", "refund",
+        "contract", "liability", "asset", "long", "construction", "main", "revenue",
+        "other", "customer", "supplier", "employee", "welfare", "tax", "interest",
+        "dividend", "capital", "loan", "borrow", "repay", "inprogress", "settlement",
+    }
+)
+_CODE_STOP_TOKENS = frozenset({"in", "of", "for", "and", "to"})
+
+
+def _controlled_fact_vocabulary() -> tuple[frozenset[str], frozenset[str]]:
+    tags = {
+        "action", "account", "business", "party", "object", "purpose",
+        "summary", "summary_fact", "account_fact", "account_path", "path",
+    }
+    codes: set[str] = set()
+    for entries in _AI_RULES.summary_semantics.get("lexicons", {}).values():
+        for entry in entries:
+            slot = str(entry.get("slot", "")).strip().lower()
+            value = str(entry.get("value", "")).strip().lower()
+            if slot:
+                tags.add(slot)
+            if value:
+                codes.add(value)
+    for concept in _AI_RULES.account_semantics.get("concepts", ()):
+        value = str(concept.get("concept", "")).strip().lower()
+        if value:
+            codes.add(value)
+    return frozenset(tags), frozenset(codes)
+
+
+_CONTROLLED_FACT_TAGS, _DICTIONARY_CODES = _controlled_fact_vocabulary()
+_CONTROLLED_FACT_TAGS = _CONTROLLED_FACT_TAGS | {"source"}
+_SOURCE_FACT_TAGS = frozenset({"summary", "summary_fact", "account", "account_fact", "account_path", "path", "source"})
+
+
+def _is_known_business_code(content: str) -> bool:
+    code = content.strip().lower()
+    if not re.fullmatch(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*", code):
+        return False
+    if code in _DICTIONARY_CODES or code in _CODE_TOKEN_TERMS:
+        return True
+    parts = code.replace("in_progress", "inprogress").split("_")
+    return all(
+        part in _CODE_STOP_TOKENS or part in _CODE_TOKEN_TERMS or part in _DICTIONARY_CODES
+        for part in parts
+    )
+
+
+def _substantive_facts(
+    facts: Sequence[str],
+    basis_text: str,
+    candidate_item_ids: Sequence[str] = (),
+    *,
+    open_source: bool = False,
+) -> tuple[str, ...]:
+    """实质事实内容：非开放来源只认可受控标签下的已知业务代码或与本侧依据重合的事实，开放来源保留弱限分复核。"""
+    basis_norm = _normalized_basis_text(basis_text).lower()
+    candidate_norms = {
+        _normalized_basis_text(value).lower() for value in candidate_item_ids
+    }
+    result: list[str] = []
+    for fact in facts:
+        stripped = fact.strip()
+        tag, sep, value = stripped.partition(":")
+        tag_key = tag.strip().lower()
+        if sep and tag_key in _NON_FACT_TAGS:
+            continue
+        content = value.strip() if sep else stripped
+        norm = _normalized_basis_text(content).lower()
+        if (
+            len(norm) < 2
+            or norm in _GENERIC_FACT_NORMS
+            or norm in _WEAK_BASIS_TERMS
+            or norm in _BASIS_LABELS
+            or norm.isdigit()
+            or _ITEM_CODE_PATTERN.fullmatch(content)
+            or norm in candidate_norms
+        ):
+            continue
+        overlaps_basis = bool(basis_norm) and (
+            any(norm[i : i + 3] in basis_norm for i in range(len(norm) - 2))
+            or (len(norm) >= 2 and norm in basis_norm)
+            or (not open_source and any(norm[i : i + 2] in basis_norm for i in range(len(norm) - 1)))
+        )
+        if open_source:
+            if not sep and (norm == basis_norm or not overlaps_basis):
+                continue
+        else:
+            if sep and tag_key not in _CONTROLLED_FACT_TAGS:
+                continue
+            if not _is_known_business_code(content):
+                if tag_key in _SOURCE_FACT_TAGS:
+                    if not overlaps_basis:
+                        continue
+                elif norm == basis_norm or not overlaps_basis:
+                    continue
+        if norm not in result:
+            result.append(norm)
+    return tuple(result)
+
+
+def _normalized_basis_text(text: str) -> str:
+    return re.sub(r"[\s，。；：、,.!！?？（）()《》\[\]【】_\-]+", "", text)
+
+
 def _parse_source_review(
     payload: object,
     task: AITask,
@@ -405,6 +650,23 @@ def _parse_source_review(
         or not facts
     ):
         return None
+    if quality is not EvidenceQuality.INVALID:
+        origin_text = _source_original_text(task.context, source)
+        norm_basis = _normalized_basis_text(basis)
+        concrete = _concrete_facts(facts)
+        in_own_source = (
+            basis.strip() in origin_text
+            if origin_text is not None
+            else basis.strip() in task.context
+        )
+        if (
+            not in_own_source
+            or len(norm_basis) < 2
+            or norm_basis in _BASIS_LABELS
+            or not concrete
+        ):
+            return None
+        facts = list(concrete)
     return AISourceReview(
         candidate,
         quality,
@@ -554,6 +816,7 @@ def validate_structured_ai_results(
             model_id=str(model_id).strip(),
             reviewed_at=str(reviewed_at),
             prior_result_difference=str(prior_difference).strip(),
+            open_candidate_sources=task.open_candidate_sources,
         )
         # 结构校验和证据重算必须使用同一套独立性约束；事实仅为另一来源
         # 子集时，不得等到正式导入阶段才因“虚假独立”抛错。
@@ -595,6 +858,15 @@ def validate_structured_ai_results(
     )
 
 
+def _ai_business_key(item: StructuredAIResult) -> tuple[object, ...]:
+    return (
+        item.task_id, item.component_id, item.summary, item.account_path,
+        item.sources_independent, item.business_conflict, item.direction_status,
+        item.reason, item.alternative_item_ids, item.note_ids,
+        item.review_round, item.prior_result_difference,
+    )
+
+
 def merge_structured_ai_results(
     expected: Sequence[AITask],
     prior_results: Sequence[StructuredAIResult],
@@ -611,37 +883,162 @@ def merge_structured_ai_results(
     cross_batch_invalid = {
         item.task_id
         for item in incoming.valid_results
-        if item.review_round in {"A", "B", "C"}
+        if item.task_id not in merged
+        and item.review_round in {"A", "B", "C"}
         and (item.component_id, item.reviewer_id) in prior_blind_reviewers
         and prior_blind_reviewers[(item.component_id, item.reviewer_id)]
         != item.review_round
     }
+    renamed: set[str] = set()
     for item in incoming.valid_results:
         if item.task_id in cross_batch_invalid:
             continue
         prior = merged.get(item.task_id)
-        if prior is not None and prior != item:
-            raise ValueError(f"AI任务 {item.task_id} 与已导入结果冲突")
+        if prior is not None:
+            if _ai_business_key(prior) != _ai_business_key(item):
+                raise ValueError(f"AI任务 {item.task_id} 与已导入结果冲突")
+            if (prior.reviewer_id, prior.model_id) != (item.reviewer_id, item.model_id):
+                renamed.add(item.task_id)
+            continue
         merged[item.task_id] = item
     ordered = tuple(
         merged[task.task_id] for task in expected if task.task_id in merged
     )
+    merged_ids = {item.task_id for item in ordered}
     missing = tuple(task.task_id for task in expected if task.task_id not in merged)
     invalid_ids = tuple(
-        sorted(set(incoming.invalid_ids).union(cross_batch_invalid))
+        sorted(set(incoming.invalid_ids).union(cross_batch_invalid) - merged_ids)
+    )
+    duplicate_ids = tuple(
+        task_id for task_id in incoming.duplicate_ids if task_id not in merged_ids
     )
     status = (
         "AI 已完成"
-        if not missing and not incoming.duplicate_ids and not invalid_ids
+        if not missing and not duplicate_ids and not invalid_ids
         else "AI 未完成"
     )
     return StructuredAIValidation(
         ordered,
         missing,
-        incoming.duplicate_ids,
+        duplicate_ids,
         invalid_ids,
         status,
+        tuple(sorted(renamed)),
     )
+
+
+def explain_structured_ai_failure(
+    task: AITask,
+    payload: Mapping[str, object],
+    valid_item_ids: set[str],
+) -> list[dict[str, str]]:
+    issues: list[dict[str, str]] = []
+
+    def add(side: str, source: str, field_name: str, reason: str, action: str) -> None:
+        issues.append({"side": side, "source": source, "field": field_name, "reason": reason, "action": action})
+
+    forbidden = sorted(_AI_FORBIDDEN_FIELDS.intersection(payload))
+    if forbidden:
+        add("top", "整体", "、".join(forbidden), "包含禁止模型自报的字段", "删除分数、金额、动作、重要性等由程序计算的字段")
+        return issues
+    required = {
+        "task_id", "component_id", "summary", "account_path", "sources_independent",
+        "business_conflict", "direction_status", "reason", "alternative_item_ids",
+        "note_ids", "review_round", "reviewer_id", "model_id", "reviewed_at",
+        "prior_result_difference",
+    }
+    missing_fields = sorted(required - set(payload))
+    if missing_fields:
+        add("top", "整体", "、".join(missing_fields), "缺少必填字段", "按任务字段契约补齐缺失字段后重发")
+    if "component_id" in payload and payload.get("component_id") != task.component_id:
+        add("top", "整体", "component_id", "业务组成编号与任务不一致", f"改为当前任务的component_id={task.component_id}")
+
+    def inspect_source(key: str, side: str, label: str, allowed: set[str]) -> None:
+        raw = payload.get(key)
+        if not isinstance(raw, Mapping):
+            add(side, label, key, f"{label}内容不是对象", f"将{key}改为该来源的复核对象")
+            return
+        side_forbidden = sorted(_AI_FORBIDDEN_FIELDS.intersection(raw))
+        if side_forbidden:
+            add(side, label, "、".join(side_forbidden), f"{label}包含禁止自报字段", "删除项目分数、金额或动作字段")
+            return
+        source_required = {"quality", "basis_text", "classification_facts", "conflict"}
+        missing_source = sorted(source_required - set(raw))
+        if missing_source or not {"candidate_item_id", "candidate_item_ids"}.intersection(raw):
+            add(side, label, key, f"{label}缺少字段：{'、'.join(missing_source or ['candidate_item_id'])}", f"补齐{label}的候选、质量、依据、事实和冲突标记")
+            return
+        quality = _quality_from_payload(raw.get("quality"))
+        basis = raw.get("basis_text")
+        facts = raw.get("classification_facts")
+        candidate = raw.get("candidate_item_id")
+        raw_candidates = raw.get("candidate_item_ids", ())
+        if (
+            quality is None or not isinstance(candidate, str)
+            or not isinstance(raw_candidates, (list, tuple))
+            or not all(isinstance(v, str) for v in raw_candidates)
+            or not isinstance(basis, str)
+            or not isinstance(facts, list)
+            or not isinstance(raw.get("conflict"), bool)
+        ):
+            add(side, label, key, f"{label}字段类型或quality取值非法（quality限invalid/weak/medium/strong）", f"按{label}字段类型重填，quality用英文枚举值")
+            return
+        candidates = tuple(dict.fromkeys(tuple(raw_candidates) or ((candidate,) if candidate else ())))
+        if quality is EvidenceQuality.INVALID:
+            if candidates or basis or facts:
+                add(side, label, key, f"{label}质量为invalid但携带了候选、依据或事实", f"确无依据时清空candidate_item_id/candidate_item_ids/basis_text/classification_facts；有据时改quality为非invalid并补正")
+            return
+        if not allowed:
+            add(side, label, "candidate_item_ids", f"{label}任务开放候选为空集合，不能形成非invalid项目候选", f"如该侧确无依据请将quality填invalid并留空候选；否则核对任务候选配置")
+        if not candidates:
+            add(side, label, "candidate_item_ids", f"{label}候选集合为空但质量不是invalid", f"从{label}允许候选（{'、'.join(sorted(allowed))}）中选择；确无依据则quality填invalid并清空候选、依据和事实")
+        else:
+            bad_leaf = [c for c in candidates if c not in valid_item_ids]
+            out_scope = [c for c in candidates if c not in allowed]
+            if bad_leaf:
+                add(side, label, "candidate_item_ids", f"{label}候选项目编号越界或不存在：{'、'.join(bad_leaf)}", f"只填标准正表末级项目且属于{label}允许候选")
+            if out_scope:
+                add(side, label, "candidate_item_ids", f"{label}候选超出该侧允许候选范围：{'、'.join(out_scope)}（允许：{'、'.join(sorted(allowed))}）", f"仅保留{label}允许范围内的候选项目")
+            if len(candidates) > 1 and quality is not EvidenceQuality.WEAK:
+                add(side, label, "quality", f"{label}返回多个候选时质量必须是weak", "多候选时quality改为weak，或收敛为唯一候选")
+        if not basis.strip() or basis.strip() not in task.context:
+            add(side, label, "basis_text", f"{label}依据原文未在任务context中出现或为空", f"从任务context中摘录与{label}对应的连续原文作为basis_text")
+        if not facts or any(not str(f).strip() for f in facts):
+            add(side, label, "classification_facts", f"{label}事实清单为空或含空白事实", f"填写{label}可核查的具体事实；若确无依据改用quality=invalid并留空事实")
+        elif basis.strip() and not _substantive_facts([str(f) for f in facts], basis, candidates, open_source=key in task.open_candidate_sources):
+            add(side, label, "classification_facts", f"{label}事实仅为项目编号、分数、方向标签、照抄依据或与依据无关的空泛句子，不能证明业务分类", f"按{label}原文改写为 维度:具体业务内容 或与原文有实质重合的业务片段；确无依据则quality填invalid并留空事实")
+
+    summary_allowed = set(task.candidate_item_ids or (task.system_item_id,)) if task.summary_candidate_item_ids is None else set(task.summary_candidate_item_ids)
+    account_allowed = set(task.candidate_item_ids or (task.system_item_id,)) if task.account_path_candidate_item_ids is None else set(task.account_path_candidate_item_ids)
+    inspect_source("summary", "summary", "摘要侧", summary_allowed)
+    inspect_source("account_path", "account_path", "科目路径侧", account_allowed)
+    if payload.get("direction_status") not in {"compatible", "incompatible"}:
+        add("top", "整体", "direction_status", "方向状态取值非法", "direction_status填compatible或incompatible")
+    expected_round = (
+        "A" if "；独立复核A：" in task.context
+        else "B" if "；独立复核B：" in task.context
+        else "C" if "；独立复核C：" in task.context
+        else "single"
+    )
+    if payload.get("review_round") != expected_round:
+        add("top", "整体", "review_round", f"复核轮次应为{expected_round}而非{payload.get('review_round')}", f"将review_round改为{expected_round}且不要跨轮混答")
+    summary = _parse_source_review(payload.get("summary"), task, valid_item_ids, EvidenceSource.SUMMARY)
+    account = _parse_source_review(payload.get("account_path"), task, valid_item_ids, EvidenceSource.ACCOUNT_PATH)
+    if summary is not None and account is not None:
+        summary_sub = set(_substantive_facts(summary.classification_facts, summary.basis_text, summary.candidate_item_ids, open_source="summary" in task.open_candidate_sources))
+        account_sub = set(_substantive_facts(account.classification_facts, account.basis_text, account.candidate_item_ids, open_source="account_path" in task.open_candidate_sources))
+        if payload.get("sources_independent") is True and (
+            summary.quality is EvidenceQuality.INVALID
+            or account.quality is EvidenceQuality.INVALID
+            or not summary_sub
+            or not account_sub
+            or summary_sub == account_sub
+        ):
+            add("top", "两侧交叉", "sources_independent", "声明独立但存在无效证据、无实质事实或去标签后两侧实质内容相同", "补充两侧各自不同的实质事实或改为sources_independent=false；无效证据不要声明独立")
+        if summary.candidate_item_ids and account.candidate_item_ids and not set(summary.candidate_item_ids).intersection(account.candidate_item_ids) and not (summary.conflict or account.conflict):
+            add("top", "两侧交叉", "business_conflict", "两侧候选无交集但未标记冲突", "核实候选差异；确属冲突则将对应conflict或business_conflict如实标记")
+    if not issues:
+        add("top", "整体", "reviewed_at", "结构字段未全部通过（检查reviewed_at时区、note_ids、alternative_item_ids或理由长度）", "核对reviewed_at带时区ISO格式、note_ids在任务中出现、alternative_item_ids不越界")
+    return issues
 
 
 def _with_verified_account_path(
@@ -675,22 +1072,59 @@ def _with_verified_account_path(
     )
 
 
+def _effective_source_quality(
+    quality: EvidenceQuality,
+    basis: str,
+    source: EvidenceSource,
+    open_sources: tuple[str, ...],
+) -> EvidenceQuality:
+    if _normalized_basis_text(basis) in _WEAK_BASIS_TERMS and quality > EvidenceQuality.WEAK:
+        return EvidenceQuality.WEAK
+    if source.value in open_sources and quality > EvidenceQuality.WEAK:
+        return EvidenceQuality.WEAK
+    return quality
+
+
 def recalculate_ai_evidence(result: StructuredAIResult):
-    summary = EvidenceSourceAssessment(
-        EvidenceSource.SUMMARY,
-        result.summary.candidate_item_id,
+    summary_quality = _effective_source_quality(
         result.summary.quality,
         result.summary.basis_text,
+        EvidenceSource.SUMMARY,
+        result.open_candidate_sources,
+    )
+    account_quality = _effective_source_quality(
+        result.account_path.quality,
+        result.account_path.basis_text,
+        EvidenceSource.ACCOUNT_PATH,
+        result.open_candidate_sources,
+    )
+    summary_facts = _substantive_facts(
         result.summary.classification_facts,
+        result.summary.basis_text,
         result.summary.candidate_item_ids,
+        open_source=EvidenceSource.SUMMARY.value in result.open_candidate_sources,
+    )
+    account_facts = _substantive_facts(
+        result.account_path.classification_facts,
+        result.account_path.basis_text,
+        result.account_path.candidate_item_ids,
+        open_source=EvidenceSource.ACCOUNT_PATH.value in result.open_candidate_sources,
+    )
+    summary = EvidenceSourceAssessment(
+        EvidenceSource.SUMMARY,
+        result.summary.candidate_item_id if summary_facts else "",
+        summary_quality if summary_facts else EvidenceQuality.INVALID,
+        result.summary.basis_text if summary_facts else "",
+        summary_facts,
+        result.summary.candidate_item_ids if summary_facts else (),
     )
     account_path = EvidenceSourceAssessment(
         EvidenceSource.ACCOUNT_PATH,
-        result.account_path.candidate_item_id,
-        result.account_path.quality,
-        result.account_path.basis_text,
-        result.account_path.classification_facts,
-        result.account_path.candidate_item_ids,
+        result.account_path.candidate_item_id if account_facts else "",
+        account_quality if account_facts else EvidenceQuality.INVALID,
+        result.account_path.basis_text if account_facts else "",
+        account_facts,
+        result.account_path.candidate_item_ids if account_facts else (),
     )
     return combine_source_assessments(
         summary,
@@ -765,18 +1199,52 @@ def _apply_ai_outcome(
         summary_preferred = decision.summary_preferred_item_id
         account_path_preferred = decision.account_path_preferred_item_id
     else:
-        summary_quality = selected_result.summary.quality.value
-        account_quality = selected_result.account_path.quality.value
+        summary_open = EvidenceSource.SUMMARY.value in selected_result.open_candidate_sources
+        account_open = EvidenceSource.ACCOUNT_PATH.value in selected_result.open_candidate_sources
+        summary_facts = _substantive_facts(
+            selected_result.summary.classification_facts,
+            selected_result.summary.basis_text,
+            selected_result.summary.candidate_item_ids,
+            open_source=summary_open,
+        )
+        account_facts = _substantive_facts(
+            selected_result.account_path.classification_facts,
+            selected_result.account_path.basis_text,
+            selected_result.account_path.candidate_item_ids,
+            open_source=account_open,
+        )
+        summary_q = (
+            _effective_source_quality(
+                selected_result.summary.quality,
+                selected_result.summary.basis_text,
+                EvidenceSource.SUMMARY,
+                selected_result.open_candidate_sources,
+            )
+            if summary_facts
+            else EvidenceQuality.INVALID
+        )
+        account_q = (
+            _effective_source_quality(
+                selected_result.account_path.quality,
+                selected_result.account_path.basis_text,
+                EvidenceSource.ACCOUNT_PATH,
+                selected_result.open_candidate_sources,
+            )
+            if account_facts
+            else EvidenceQuality.INVALID
+        )
+        summary_quality = summary_q.value
+        account_quality = account_q.value
         independent = selected_assessment.sources_independent
-        summary_candidates = selected_result.summary.candidate_item_ids
-        account_path_candidates = selected_result.account_path.candidate_item_ids
-        summary_preferred = selected_result.summary.candidate_item_id
-        account_path_preferred = selected_result.account_path.candidate_item_id
+        summary_candidates = selected_result.summary.candidate_item_ids if summary_facts else ()
+        account_path_candidates = selected_result.account_path.candidate_item_ids if account_facts else ()
+        summary_preferred = selected_result.summary.candidate_item_id if summary_facts else ""
+        account_path_preferred = selected_result.account_path.candidate_item_id if account_facts else ""
         evidence_sources = tuple(
             source.value
             for source, quality in (
-                (EvidenceSource.SUMMARY, selected_result.summary.quality),
-                (EvidenceSource.ACCOUNT_PATH, selected_result.account_path.quality),
+                (EvidenceSource.SUMMARY, summary_q),
+                (EvidenceSource.ACCOUNT_PATH, account_q),
             )
             if quality is not EvidenceQuality.INVALID
         )
@@ -1444,12 +1912,24 @@ def resolve_structured_ai_results(
     return tuple(routed)
 
 
-def write_ai_tasks_jsonl(path: Path, tasks: Sequence[AITask]) -> None:
+def write_ai_tasks_jsonl(
+    path: Path,
+    tasks: Sequence[AITask],
+    *,
+    run_id: str = "",
+    batch_id: str = "",
+) -> None:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     with target.open("w", encoding="utf-8-sig", newline="\n") as output:
         for task in tasks:
             payload = asdict(task)
+            payload["review_round"] = (
+                "A" if "；独立复核A：" in task.context
+                else "B" if "；独立复核B：" in task.context
+                else "C" if "；独立复核C：" in task.context
+                else "single"
+            )
             for field in (
                 "original_item",
                 "system_item_id",
@@ -1457,6 +1937,13 @@ def write_ai_tasks_jsonl(path: Path, tasks: Sequence[AITask]) -> None:
                 "candidate_item_ids",
                 "summary_candidate_item_ids",
                 "account_path_candidate_item_ids",
+                "cash_direction",
+                "open_candidate_sources",
             ):
                 payload.pop(field, None)
+            payload["填写说明"] = build_ai_review_instructions(task)
+            if run_id:
+                payload["run_id"] = run_id
+            if batch_id:
+                payload["batch_id"] = batch_id
             output.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
