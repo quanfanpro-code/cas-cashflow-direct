@@ -281,7 +281,7 @@ def test_分类越界空集合事实质量失败指侧别且仅重发未完成�
     case_root = tmp_path / "两互盲业务"
     case_root.mkdir()
     source = write_ai_batch_case(case_root, 2)
-    preflight = run_preflight([source], ("1000000", "750000", "50000"), case_root)
+    preflight = run_preflight([source], ("1000000", "50000", "10000"), case_root)
     confirm_cash_scope(preflight.run_dir, preflight.recommended_cash_decisions)
     mark_dictionary_complete(preflight.run_dir)
     run_classification(preflight.run_dir)
@@ -468,7 +468,7 @@ def test_已通过重交冲突与同批新正确记录按行隔离(tmp_path: Pat
     case_root = tmp_path / "两互盲业务"
     case_root.mkdir()
     source = write_ai_batch_case(case_root, 2)
-    preflight = run_preflight([source], ("1000000", "750000", "50000"), case_root)
+    preflight = run_preflight([source], ("1000000", "50000", "10000"), case_root)
     confirm_cash_scope(preflight.run_dir, preflight.recommended_cash_decisions)
     mark_dictionary_complete(preflight.run_dir)
     run_classification(preflight.run_dir)

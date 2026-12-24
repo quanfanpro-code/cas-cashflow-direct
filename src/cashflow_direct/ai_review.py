@@ -1695,6 +1695,11 @@ def resolve_structured_ai_results(
                     candidate_id = chosen_assessment.candidate_item_id
                     score = chosen_assessment.score
                     decision_source = "ai_blind_consensus_decision"
+                elif not valid_votes:
+                    next_action = _AI_UNRESOLVED_ACTION
+                    candidate_id = decision.system_item_id
+                    score = None
+                    decision_source = "ai_review_pending_human"
                 else:
                     next_action = DecisionAction.AI_THIRD_REVIEW
                     candidate_id = decision.system_item_id
@@ -1780,6 +1785,8 @@ def resolve_structured_ai_results(
             "blank_55_single",
             "blank_70_single",
             "blank_90_single",
+            "blank_70_first_a",
+            "blank_90_first_a",
         }:
             chosen_assessment, chosen_result = (
                 valid_votes[0] if len(valid_votes) == 1 else (None, None)
@@ -1877,7 +1884,16 @@ def resolve_structured_ai_results(
                     candidate_id = chosen_assessment.candidate_item_id
                     score = chosen_assessment.score
                     decision_source = "ai_reviewed_system_decision"
-                elif materiality in {MaterialityLevel.M1, MaterialityLevel.M2}:
+                elif review_policy in {"blank_70_first_a", "blank_90_first_a"}:
+                    next_action = DecisionAction.DOUBLE_AI_REVIEW
+                    candidate_id = decision.system_item_id
+                    score = None
+                    decision_source = "ai_review_waiting_blind_double"
+                    review_policy = "blank_low_majority"
+                elif (
+                    review_policy not in {"blank_low_single", "blank_55_single"}
+                    and materiality in {MaterialityLevel.M1, MaterialityLevel.M2}
+                ):
                     next_action = DecisionAction.DOUBLE_AI_REVIEW
                     candidate_id = decision.system_item_id
                     score = None

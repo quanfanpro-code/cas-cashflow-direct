@@ -186,3 +186,33 @@ def test_explicitly_excluded_base_excludes_vat_without_a_second_decision() -> No
     assert vat.excluded is True
     assert vat.system_item_id == ""
     assert vat.decision_action == "vat_follow_base"
+
+
+def test_missing_vat_refresh_keeps_fallback_reason_without_duplicating_segment() -> None:
+    components = (
+        _component("CMP-BASE", "应付账款_供应商"),
+        _component("CMP-VAT", "应交税费_应交增值税_进项税额"),
+    )
+    allocations = (
+        ComponentSourceAllocation("CMP-BASE", "CASH-1", -100),
+        ComponentSourceAllocation("CMP-VAT", "CASH-2", -13),
+    )
+    relations = build_vat_companion_relations(components, allocations)
+    vat = replace(
+        _decision("CMP-VAT", "CFO-07", resolved=True),
+        decision_source="system_low_amount_fallback",
+        reason="原候选判断；增值税附属关系：未找到共用现金来源的唯一基础交易；低于实际执行重要性，按较高分独立来源兜底",
+    )
+
+    once = apply_vat_companion_relations(
+        (_decision("CMP-BASE", "CFO-04", resolved=True), vat), relations
+    )
+    twice = apply_vat_companion_relations(
+        (_decision("CMP-BASE", "CFO-04", resolved=True), once[1]), relations
+    )
+
+    assert once[1] == twice[1]
+    assert twice[1].reason.count("增值税附属关系：") == 1
+    assert "低于实际执行重要性" in twice[1].reason
+    assert twice[1].vat_base_missing is True
+    assert twice[1].vat_base_component_id == ""

@@ -20,6 +20,7 @@ from cashflow_direct.decision_policy import (
     OriginalItemState,
     route_decision,
 )
+from cashflow_direct.blank_original_fallback import apply_blank_original_fallback
 from cashflow_direct.consistency import find_consistency_groups
 from cashflow_direct.components import ComponentSourceAllocation
 from cashflow_direct.materiality import (
@@ -41,9 +42,14 @@ _SOURCE_CN = {
     SOURCE_SUMMARY: "摘要",
     SOURCE_ACCOUNT_PATH: "完整对方科目路径",
 }
+_REG = default_rule_registry()
 _AUTOMATIC_ACTIONS = frozenset(
     DecisionAction(value)
-    for value in default_rule_registry().action_group("automatic")
+    for value in _REG.action_group("automatic")
+)
+_SYSTEM_LOW_POLICY = str(_REG.evidence_policy["fallback"]["system_low_policy"])
+_BLANK_FIRST_A_POLICIES = frozenset(
+    _REG.evidence_policy["blank_routing"]["m2_uplift_first_a_policies"].values()
 )
 
 
@@ -524,6 +530,7 @@ def route_classification_decisions(
 ) -> ClassificationRoutingResult:
     from cashflow_direct.ai_review import (
         build_ai_task,
+        build_blind_ai_tasks,
         company_note_applies,
         company_note_is_active,
     )
@@ -642,14 +649,36 @@ def route_classification_decisions(
             source_conflict=decision.source_conflict,
             business_conflict=business_conflict,
             direction_status=direction_status,
+            unique_candidate=bool(
+                decision.system_item_id
+                and len(set(decision.candidate_item_ids or (decision.system_item_id,))) == 1
+            ),
+            pre_independence_score=(
+                max(decision.summary_quality, decision.account_path_quality)
+                if component.pairing_independence_restored
+                and not decision.source_conflict
+                and decision.evidence_score is not None
+                and decision.evidence_score
+                > max(decision.summary_quality, decision.account_path_quality)
+                else None
+            ),
             automatic_change_threshold=automatic_change_threshold,
             summary_quality=decision.summary_quality,
             account_path_quality=decision.account_path_quality,
         )
         is_automatic = route.action in automatic_actions
+        low_blank_for_fallback = (
+            original_state in {OriginalItemState.BLANK, OriginalItemState.UNSTANDARDIZABLE}
+            and assessment.single_level in {MaterialityLevel.M0, MaterialityLevel.M1}
+        )
         if company_rule_conflict:
             route_reason = (
-                f"{decision.reason}；同一业务同时命中相互冲突的公司规则，必须人工决定"
+                f"{decision.reason}；同一业务同时命中相互冲突的公司规则，"
+                + (
+                    "低于实际执行重要性按系统兜底处理"
+                    if low_blank_for_fallback
+                    else "必须人工决定"
+                )
             )
         elif vat_base_missing:
             route_reason = (
@@ -734,12 +763,17 @@ def route_classification_decisions(
                 ),
             )
             if route.action is DecisionAction.AI_REVIEW:
-                tasks.append(
-                    replace(
-                        build_ai_task(component, task_decision, company_notes),
-                        open_candidate_sources=open_sources,
+                if route.review_policy in _BLANK_FIRST_A_POLICIES:
+                    tasks.extend(
+                        build_blind_ai_tasks(component, task_decision, ("A",), company_notes)
                     )
-                )
+                else:
+                    tasks.append(
+                        replace(
+                            build_ai_task(component, task_decision, company_notes),
+                            open_candidate_sources=open_sources,
+                        )
+                    )
             else:
                 base = build_ai_task(component, task_decision, company_notes)
                 for slot in ("A", "B"):
@@ -757,6 +791,25 @@ def route_classification_decisions(
                             context=f"{base.context}；独立复核{slot}：不得查看另一复核结果",
                         )
                     )
+    fallback_leaf_ids = tuple(item.item_id for item in rule_pack.statement_items if item.is_leaf)
+    fallback_directions = {
+        item.item_id: item.normal_direction for item in rule_pack.statement_items if item.is_leaf
+    }
+    component_by_id = {item.component_id: item for item in components}
+    routed = [
+        apply_blank_original_fallback(
+            component_by_id[item.component_id],
+            replace(item, resolved=False),
+            materiality,
+            fallback_leaf_ids,
+            fallback_directions,
+            rule_pack=rule_pack,
+        )
+        if item.ai_review_policy == _SYSTEM_LOW_POLICY
+        and item.decision_action == DecisionAction.AUTOMATIC_FILL.value
+        else item
+        for item in routed
+    ]
     relations = build_vat_companion_relations(components, source_allocations)
     routed = list(apply_vat_companion_relations(routed, relations))
     dependent_vat_ids = {

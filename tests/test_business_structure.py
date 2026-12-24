@@ -772,3 +772,34 @@ def test_structure_pending_cannot_enter_low_amount_fallback_or_classification_ai
     assert not routed.ai_tasks
     assert all(not d.resolved and not d.excluded and not d.system_item_id for d in routed.decisions)
     assert all(d.candidate_status == "structure_pending" for d in routed.decisions)
+
+
+def test_reciprocal_pairing_without_summary_does_not_mark_path_dependency():
+    rows = (
+        replace(entry(1, "银行存款_结算户", -600, "甲批次付款"), counterpart_name="应付账款"),
+        replace(entry(2, "银行存款_结算户", -900, "乙批次付款"), counterpart_name="在建工程"),
+        replace(entry(3, "应付账款_供应商甲", 600, "甲公司货款"), counterpart_name="银行存款"),
+        replace(entry(4, "在建工程_设备乙", 900, "乙设备采购"), counterpart_name="银行存款"),
+    )
+
+    result = build(rows)
+
+    assert not result.structure_requests
+    assert len(result.components) == 2
+    assert all("path_depends_on_summary" not in c.anomalies for c in result.components)
+    assert all(c.pairing_independence_restored for c in result.components)
+
+
+def test_summary_needed_to_split_two_cash_batches_keeps_path_dependency():
+    rows = (
+        entry(1, "银行存款_结算户", -600, "甲批次付款"),
+        entry(2, "银行存款_结算户", -900, "乙批次付款"),
+        entry(3, "应付账款_供应商甲", 600, "甲批次付款"),
+        entry(4, "在建工程_设备乙", 900, "乙批次付款"),
+    )
+
+    result = build(rows)
+
+    assert not result.structure_requests
+    assert len(result.components) == 2
+    assert all("path_depends_on_summary" in c.anomalies for c in result.components)

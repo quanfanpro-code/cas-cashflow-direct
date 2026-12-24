@@ -91,7 +91,12 @@ def build_vat_companion_relations(
 
 
 def _base_reason(reason: str) -> str:
-    return reason.split("；增值税附属关系：", 1)[0].removesuffix(
+    cleaned = "；".join(
+        part
+        for part in reason.split("；")
+        if not part.startswith("增值税附属关系：")
+    )
+    return cleaned.removesuffix(
         "；进项税或销项税缺少同一现金业务内已识别的基础交易，不能据此修改原项目"
     )
 

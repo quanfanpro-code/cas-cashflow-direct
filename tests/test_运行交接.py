@@ -34,9 +34,9 @@ def _state(run_dir: Path) -> dict:
     return json.loads((Path(run_dir) / "计算留痕数据" / "运行状态.json").read_text(encoding="utf-8-sig"))
 
 
-def _prepare_to_ai(root: Path, source: Path, mode: str) -> Path:
+def _prepare_to_ai(root: Path, source: Path, mode: str, materiality=("1000000", "750000", "50000")) -> Path:
     root.mkdir(parents=True, exist_ok=True)
-    preflight = run_preflight([source], ("1000000", "750000", "50000"), output_parent=root, context_mode=mode)
+    preflight = run_preflight([source], materiality, output_parent=root, context_mode=mode)
     confirm_cash_scope(preflight.run_dir, preflight.recommended_cash_decisions)
     mark_dictionary_complete(preflight.run_dir)
     run_classification(preflight.run_dir)
@@ -359,7 +359,7 @@ def test_128k导入核对解析路径原始哈希与任务包归属(tmp_path: Pa
     in_dir = tmp_path / "in"
     in_dir.mkdir(parents=True, exist_ok=True)
     source = write_ai_end_to_end_case(in_dir)
-    run_dir = _prepare_to_ai(tmp_path / "r128", source, "128K")
+    run_dir = _prepare_to_ai(tmp_path / "r128", source, "128K", ("1000000", "50000", "10000"))
     state = _state(run_dir)
     pending = _active_pending(state)
     task = pending[0]

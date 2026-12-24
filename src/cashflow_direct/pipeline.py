@@ -3704,11 +3704,18 @@ def run_classification(run_dir: Path) -> ClassificationStageResult:
             fallback_materiality,
             fallback_leaf_ids,
             fallback_directions,
+            rule_pack=rules,
         )
         if item.decision_action == "human_decision"
         and item.candidate_status != "invalid_input"
         else item
         for item in decisions
+    )
+    decisions = tuple(
+        apply_vat_companion_relations(
+            decisions,
+            build_vat_companion_relations(components, build.source_allocations),
+        )
     )
     state["documented_reversal_links"] = list(reversal_links)
     _write_trace_jsonl(run_dir, "明确冲销配对留痕.jsonl", reversal_links)
@@ -3914,10 +3921,24 @@ def _build_pending_ai_followups(
             }
             missing_slots = tuple(slot for slot in ("A", "B") if slot not in existing_slots)
             if missing_slots:
+                task_decision = decision
+                if "A" in existing_slots and "B" in missing_slots:
+                    original_task = next(
+                        (t for t in current_tasks if "；独立复核A：" in t.context),
+                        None,
+                    )
+                    if original_task is not None:
+                        task_decision = replace(
+                            decision,
+                            system_item_id=original_task.system_item_id,
+                            candidate_item_ids=original_task.candidate_item_ids,
+                            summary_candidate_item_ids=original_task.summary_candidate_item_ids,
+                            account_path_candidate_item_ids=original_task.account_path_candidate_item_ids,
+                        )
                 followups.extend(
                     build_blind_ai_tasks(
                         component,
-                        decision,
+                        task_decision,
                         missing_slots,
                         company_notes,
                     )
@@ -4708,6 +4729,7 @@ def import_ai_results(
                     materiality,
                     ordered_leaf_item_ids,
                     item_directions,
+                    rule_pack=rules,
                 )
                 for item in resolved
             )

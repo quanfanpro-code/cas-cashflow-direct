@@ -163,7 +163,7 @@ def test_双无候选不放宽成同方向全体且双方缺证有合法出口()
         component_id="CMP-EMPTY",
         voucher_key="V-E",
         summary="虚构不明款项",
-        cash_delta_cent=20000,
+        cash_delta_cent=200_000,
         counterpart_accounts=("2241_虚构其他往来",),
     )
     decision = ClassificationDecision(
@@ -381,15 +381,33 @@ def test_小额兜底保护税费附属与有效原项目且保留真实未识�
     comp = CashflowComponent("C-FB", "V-FB", "虚构杂项", -5000, ("2241_虚构往来",))
 
     protected = (
-        replace(base, vat_base_missing=True),
-        replace(base, company_rule_conflict=True),
-        replace(base, net_item_facts_missing=True),
         replace(base, original_item_state="conflicts", original_standard_item_id="CFO-07"),
+        replace(base, decision_action="confirm_cash_scope"),
     )
     for item in protected:
         assert apply_blank_original_fallback(
             comp, item, materiality, ordered, directions
         ) == item
+    invalid_fb = apply_blank_original_fallback(
+        comp,
+        replace(base, decision_action="isolate_invalid_input", candidate_status="invalid_input"),
+        materiality,
+        ordered,
+        directions,
+    )
+    assert invalid_fb.resolved is True
+    assert invalid_fb.candidate_status == "invalid_input"
+
+    restored = (
+        replace(base, vat_base_missing=True),
+        replace(base, company_rule_conflict=True),
+        replace(base, net_item_facts_missing=True),
+        replace(base, individual_tax_fact_missing=True),
+    )
+    for item in restored:
+        result = apply_blank_original_fallback(comp, item, materiality, ordered, directions)
+        assert result.resolved is True
+        assert result.decision_source == "system_low_amount_fallback"
 
     resolved = apply_blank_original_fallback(
         comp, base, materiality, ordered, directions
@@ -397,6 +415,46 @@ def test_小额兜底保护税费附属与有效原项目且保留真实未识�
     assert resolved.resolved is True
     assert resolved.system_item_id == "CFO-07"
     assert resolved.decision_source == "system_low_amount_fallback"
+
+
+def test_低额空白公司规则冲突兜底保留警告且不含必须人工决定() -> None:
+    from cashflow_direct.classification import route_classification_decisions
+
+    comp = CashflowComponent(
+        "C-NOTE", "V-NOTE", "支付设备押金", -5_000, ("其他应付款_设备押金",)
+    )
+    decision = ClassificationDecision(
+        component_id="C-NOTE",
+        system_item_id="CFO-07",
+        system_item_name="支付其他与经营活动有关的现金",
+        normal_direction="outflow",
+        matched_rule_id="TEST",
+        reason="构造押金候选",
+        evidence_level="strong",
+        resolved=False,
+        evidence_score=70,
+        candidate_item_ids=("CFO-07",),
+        original_item_state="blank",
+        summary_quality=25,
+        account_path_quality=45,
+        candidate_status="available",
+    )
+    materiality = MaterialityAmounts(
+        overall_cent=2_000_000, performance_cent=100_000, trivial_cent=1_000
+    )
+    notes = (
+        {"note_id": "NOTE-A", "内容": "押金经营", "涉及科目或词": ["设备押金"], "建议处理": "CFO-07", "状态": "采用"},
+        {"note_id": "NOTE-B", "内容": "押金投资", "涉及科目或词": ["设备押金"], "建议处理": "CFI-06", "状态": "采用"},
+    )
+    routed = route_classification_decisions((comp,), (decision,), materiality, company_notes=notes)
+    result = apply_blank_original_fallback(
+        comp, routed.decisions[0], materiality, ("CFO-03", "CFO-07"), {"CFO-03": "inflow", "CFO-07": "outflow"}
+    )
+
+    assert result.resolved is True
+    assert result.company_rule_conflict is True
+    assert "公司规则" in result.reason
+    assert "必须人工决定" not in result.reason
 
 
 def test_无AI任务时run_classification仍执行小额兜底(tmp_path: Path, monkeypatch) -> None:

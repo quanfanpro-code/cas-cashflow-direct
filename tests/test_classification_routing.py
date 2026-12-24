@@ -1049,6 +1049,255 @@ def test_overall_material_refund_clue_uses_the_normal_human_route() -> None:
     assert result.ai_tasks == ()
 
 
+def test_blank_m1_45_unique_auto_fills_and_m2_55_uses_one_task() -> None:
+    m1_45 = cashflow_component(
+        "支付货款",
+        -500,
+        ("应付账款_供应商",),
+        original_item_text="",
+        component_id="BLANK-M1-45",
+    )
+    m2_55 = cashflow_component(
+        "支付货款",
+        -5_000,
+        ("应付账款_供应商",),
+        original_item_text="",
+        component_id="BLANK-M2-55",
+    )
+    d1 = replace(
+        _decision("BLANK-M1-45", score=45, state="blank", candidate="CFO-04"),
+        candidate_item_ids=("CFO-04",),
+        summary_quality=45,
+        account_path_quality=0,
+    )
+    d2 = replace(
+        _decision("BLANK-M2-55", score=55, state="blank", candidate="CFO-04"),
+        candidate_item_ids=("CFO-04",),
+        summary_quality=45,
+        account_path_quality=10,
+    )
+
+    result = route_classification_decisions(
+        (m1_45, m2_55), (d1, d2), THRESHOLDS
+    )
+    by_id = {item.component_id: item for item in result.decisions}
+
+    assert by_id["BLANK-M1-45"].decision_action == "automatic_fill"
+    assert by_id["BLANK-M1-45"].resolved is True
+    assert by_id["BLANK-M2-55"].decision_action == "ai_review"
+    assert by_id["BLANK-M2-55"].ai_review_policy == "blank_55_single"
+    assert [task.component_id for task in result.ai_tasks] == ["BLANK-M2-55"]
+
+
+def test_blank_m1_non_unique_45_routes_to_single_review_not_auto_fill() -> None:
+    component = cashflow_component(
+        "支付货款",
+        -500,
+        ("应付账款_供应商",),
+        original_item_text="",
+        component_id="BLANK-M1-MULTI",
+    )
+    decision = replace(
+        _decision("BLANK-M1-MULTI", score=45, state="blank", candidate=""),
+        system_item_name="",
+        candidate_item_ids=("CFO-04", "CFO-07"),
+    )
+
+    result = route_classification_decisions(
+        (component,), (decision,), THRESHOLDS
+    )
+
+    assert result.decisions[0].decision_action == "ai_review"
+    assert result.decisions[0].ai_review_policy == "blank_low_single"
+    assert len(result.ai_tasks) == 1
+
+
+def test_valid_original_not_newly_reviewed_only_because_independence_uplifts_score() -> None:
+    plain_component = cashflow_component(
+        "支付设备维修款",
+        -500,
+        ("管理费用_维修费",),
+        original_item_text="支付其他与经营活动有关的现金",
+        component_id="VALID-NO-NEW-REVIEW",
+    )
+    component = replace(plain_component, pairing_independence_restored=True)
+    decision = replace(
+        _decision("VALID-NO-NEW-REVIEW", score=70, state="conflicts", candidate="CFO-04"),
+        candidate_item_ids=("CFO-04",),
+        original_standard_item_id="CFO-07",
+        summary_quality=25,
+        account_path_quality=45,
+        sources_independent=True,
+    )
+
+    result = route_classification_decisions(
+        (component,), (decision,), THRESHOLDS
+    )
+    ordinary = route_classification_decisions(
+        (plain_component,), (decision,), THRESHOLDS
+    )
+
+    assert result.decisions[0].decision_action == "automatic_keep"
+    assert result.decisions[0].system_item_id == "CFO-07"
+    assert result.ai_tasks == ()
+    assert ordinary.decisions[0].decision_action == "ai_review"
+
+
+def test_m0_low_bare_routing_is_system_fallback_and_high_incompatible_never_fills_reverse() -> None:
+    low_zero = cashflow_component(
+        "不明款项", -50, ("其他应付款_往来",), original_item_text="", component_id="M0-ZERO"
+    )
+    low_weak = cashflow_component(
+        "不明款项", -50, ("其他应付款_往来",), original_item_text="", component_id="M0-WEAK"
+    )
+    high_reverse = cashflow_component(
+        "退款方向异常", -50, ("应付账款_供应商",), original_item_text="", component_id="M0-REVERSE"
+    )
+    decisions = (
+        replace(
+            _decision("M0-ZERO", score=0, state="blank", candidate=""),
+            system_item_name="",
+            normal_direction="net",
+            candidate_item_ids=(),
+            candidate_status="no_candidate",
+        ),
+        _decision("M0-WEAK", score=20, state="blank", candidate="CFO-04"),
+        replace(
+            _decision("M0-REVERSE", score=70, state="blank", candidate="CFO-01"),
+            system_item_name="销售商品、提供劳务收到的现金",
+            normal_direction="inflow",
+            candidate_item_ids=("CFO-01",),
+        ),
+    )
+
+    result = route_classification_decisions(
+        (low_zero, low_weak, high_reverse), decisions, THRESHOLDS
+    )
+    by_id = {item.component_id: item for item in result.decisions}
+
+    assert result.ai_tasks == ()
+    for component_id in ("M0-ZERO", "M0-WEAK", "M0-REVERSE"):
+        item = by_id[component_id]
+        assert item.resolved is True
+        assert item.decision_action == "automatic_fill"
+        assert item.decision_source == "system_low_amount_fallback"
+        assert item.normal_direction == "outflow"
+        assert item.reason.startswith("构造候选") or item.reason
+    assert by_id["M0-ZERO"].system_item_id == "CFO-07"
+    assert by_id["M0-ZERO"].evidence_score == 0
+    assert by_id["M0-WEAK"].system_item_id == "CFO-04"
+    assert by_id["M0-REVERSE"].system_item_id != "CFO-01"
+    assert by_id["M0-REVERSE"].evidence_score == 70
+
+
+def test_uplifted_blank_m2_first_a_followups_never_exceed_old_double_plus_c_limit() -> None:
+    import cashflow_direct.pipeline as pipeline_module
+    from cashflow_direct.decision_policy import EvidenceQuality
+    from cashflow_direct.ai_review import (
+        AISourceReview,
+        StructuredAIResult,
+        build_blind_ai_tasks,
+        resolve_structured_ai_results,
+    )
+
+    component = replace(
+        cashflow_component(
+            "支付设备款购建生产线",
+            -5_000,
+            ("在建工程_生产线设备",),
+            original_item_text="",
+            component_id="UPLIFT-M2",
+        ),
+        pairing_independence_restored=True,
+    )
+    decision = replace(
+        _decision("UPLIFT-M2", score=70, state="blank", candidate="CFO-04"),
+        candidate_item_ids=("CFO-04",),
+        normal_direction="outflow",
+        summary_quality=25,
+        account_path_quality=45,
+        sources_independent=True,
+    )
+    restored_component = replace(component, pairing_independence_restored=True)
+    routed = route_classification_decisions(
+        (restored_component,), (decision,), THRESHOLDS
+    )
+
+    assert len(routed.ai_tasks) == 1
+    assert "；独立复核A：" in routed.ai_tasks[0].context
+    assert routed.ai_tasks[0].task_id == build_blind_ai_tasks(
+        restored_component, routed.decisions[0], ("A",)
+    )[0].task_id
+    native_plain = route_classification_decisions(
+        (replace(component, pairing_independence_restored=False),), (decision,), THRESHOLDS
+    )
+    assert native_plain.ai_tasks[0].context.find("；独立复核") == -1
+
+    def vote(task_id: str, item_id: str, *, strong: bool, direction: str = "compatible"):
+        return StructuredAIResult(
+            task_id=task_id,
+            component_id="UPLIFT-M2",
+            summary=AISourceReview(
+                item_id, EvidenceQuality.STRONG if strong else EvidenceQuality.WEAK,
+                "支付设备款购建生产线", ("action:支付设备款",), False,
+            ),
+            account_path=AISourceReview(
+                item_id, EvidenceQuality.MEDIUM,
+                "在建工程_生产线设备", ("account:在建工程",), False,
+            ),
+            sources_independent=True,
+            business_conflict=False,
+            direction_status=direction,
+            reason="匿名复核",
+            alternative_item_ids=(),
+            note_ids=(),
+            review_round="A" if task_id.endswith(("A", "single")) else "B",
+        )
+
+    task_a = routed.ai_tasks[0]
+    one_pass = resolve_structured_ai_results(
+        routed.decisions, (task_a,), (vote(task_a.task_id, "CFO-04", strong=True),),
+        {"CFO-04": "购买商品、接受劳务支付的现金"}, {"CFO-04": "outflow"},
+    )
+    assert one_pass[0].resolved is True and one_pass[0].decision_action == "automatic_fill"
+    assert pipeline_module._build_pending_ai_followups(
+        one_pass, (restored_component,), routed.ai_tasks, ()
+    ) == ()
+
+    weak_a_same_dir = replace(vote(task_a.task_id, "CFO-04", strong=False), review_round="A")
+    failed_a = resolve_structured_ai_results(
+        routed.decisions, (task_a,), (weak_a_same_dir,),
+        {"CFO-04": "购买商品、接受劳务支付的现金"}, {"CFO-04": "outflow"},
+    )
+    assert failed_a[0].decision_action == "double_ai_review"
+    only_b = pipeline_module._build_pending_ai_followups(
+        failed_a, (restored_component,), routed.ai_tasks, ()
+    )
+    assert len(only_b) == 1
+    assert "；独立复核B：" in only_b[0].context
+    assert "；独立复核A：" not in only_b[0].context
+    assert only_b[0].candidate_item_ids == task_a.candidate_item_ids
+
+    item_names = {
+        "CFO-04": "购买商品、接受劳务支付的现金",
+        "CFO-07": "支付其他与经营活动有关的现金",
+    }
+    item_dirs = {"CFO-04": "outflow", "CFO-07": "outflow"}
+    b_disagree = vote(only_b[0].task_id, "CFO-07", strong=True)
+    b_disagree = replace(b_disagree, review_round="B")
+    after_ab = resolve_structured_ai_results(
+        failed_a, (task_a, only_b[0]), (weak_a_same_dir, b_disagree), item_names, item_dirs
+    )
+    assert after_ab[0].decision_action == "ai_third_review"
+    only_c = pipeline_module._build_pending_ai_followups(
+        after_ab, (restored_component,), (*routed.ai_tasks, *only_b), ()
+    )
+    assert len(only_c) == 1
+    assert "；独立复核C：" in only_c[0].context
+    all_ids = {task_a.task_id, only_b[0].task_id, only_c[0].task_id}
+    assert len(all_ids) == 3
+
+
 def test_small_returned_fee_uses_the_normal_blank_item_route() -> None:
     component = cashflow_component(
         "退还手续费",

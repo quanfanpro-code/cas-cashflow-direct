@@ -130,25 +130,57 @@ def test_equal_scores_different_items_prefer_account_path() -> None:
     assert result.fallback_source == "account_path"
 
 
-def test_multiple_candidates_use_source_preference_then_statement_order() -> None:
+def test_multiple_candidates_use_source_preference_without_statement_order_guessing() -> None:
     preferred = apply(
         decision(
             account_path_candidate_item_ids=("CFO-07", "CFO-04"),
             account_path_preferred_item_id="CFO-07",
         )
     )
-    ordered = apply(
+    no_preferred = apply(
         decision(
             system_item_id="",
-            account_path_candidate_item_ids=("CFO-07", "CFO-04"),
+            account_path_candidate_item_ids=("CFO-04", "CFO-07"),
             account_path_preferred_item_id="",
         )
     )
 
     assert preferred.system_item_id == "CFO-07"
     assert preferred.fallback_step == "source_preferred"
-    assert ordered.system_item_id == "CFO-04"
-    assert ordered.fallback_step == "statement_order"
+    assert no_preferred.system_item_id == "CFO-07"
+    assert no_preferred.fallback_step == "direction_other_operating"
+    assert no_preferred.fallback_source == "cash_direction"
+
+
+def test_blank_low_system_uses_unique_compatible_candidate_else_direction_default() -> None:
+    unique = apply(
+        decision(
+            ai_review_policy="blank_low_system",
+            candidate_item_ids=("CFO-01", "CFO-04"),
+            summary_candidate_item_ids=("CFO-01",),
+            account_path_candidate_item_ids=("CFO-04",),
+            account_path_preferred_item_id="",
+            summary_preferred_item_id="CFO-01",
+            system_item_id="",
+        )
+    )
+    multiple = apply(
+        decision(
+            ai_review_policy="blank_low_system",
+            candidate_item_ids=("CFO-04", "CFO-07"),
+            summary_candidate_item_ids=("CFO-07",),
+            account_path_candidate_item_ids=("CFO-04",),
+            system_item_id="",
+        )
+    )
+
+    assert unique.resolved is True
+    assert unique.system_item_id == "CFO-04"
+    assert unique.fallback_step == "unique_compatible"
+    assert unique.evidence_score == 35
+    assert multiple.resolved is True
+    assert multiple.system_item_id == "CFO-07"
+    assert multiple.fallback_step == "direction_other_operating"
 
 
 @pytest.mark.parametrize(
@@ -180,24 +212,67 @@ def test_no_candidates_fall_back_to_other_operating_by_cash_direction(
 
 
 def test_blank_original_invalid_input_below_performance_still_gets_cash_direction_fallback() -> None:
-    result = apply(
-        decision(
-            decision_action="isolate_invalid_input",
-            candidate_status="invalid_input",
-            candidate_item_ids=(),
-            summary_candidate_item_ids=(),
-            account_path_candidate_item_ids=(),
-            summary_quality=0,
-            account_path_quality=0,
-            evidence_score=0,
-        )
+    current = decision(
+        decision_action="isolate_invalid_input",
+        candidate_status="invalid_input",
+        candidate_item_ids=(),
+        summary_candidate_item_ids=(),
+        account_path_candidate_item_ids=(),
+        summary_quality=0,
+        account_path_quality=0,
+        evidence_score=0,
     )
+
+    result = apply(current)
 
     assert result.resolved is True
     assert result.system_item_id == "CFO-07"
     assert result.decision_action == "automatic_fill"
     assert result.candidate_status == "invalid_input"
+    assert result.evidence_score == 0
+    assert result.fallback_source == "cash_direction"
     assert result.reason.startswith("既有判断仍未取得唯一项目")
+
+
+@pytest.mark.parametrize(
+    "field",
+    ("vat_base_missing", "company_rule_conflict", "net_item_facts_missing", "individual_tax_fact_missing"),
+)
+def test_four_missing_fact_or_rule_conflict_flags_fall_back_with_warnings_kept(field: str) -> None:
+    warning = f"原始警告：{field}不能据此自动修改原项目"
+    current = decision(
+        reason=f"既有候选判断；{warning}",
+        **{field: True},
+    )
+
+    result = apply(current)
+
+    assert result.resolved is True
+    assert result.decision_action == "automatic_fill"
+    assert result.decision_source == "system_low_amount_fallback"
+    assert getattr(result, field) is True
+    assert warning in result.reason
+    assert result.evidence_score == current.evidence_score
+
+
+@pytest.mark.parametrize(
+    "current,anomalies",
+    [
+        (decision(decision_action="confirm_cash_scope"), ()),
+        (decision(vat_base_missing=True), ("structure_pending",)),
+    ],
+)
+def test_cash_scope_and_structure_boundaries_are_not_fallback_resolved(
+    current: ClassificationDecision, anomalies: tuple[str, ...]
+) -> None:
+    comp = replace(component(), anomalies=anomalies)
+    assert apply_blank_original_fallback(
+        comp,
+        current,
+        MaterialityAmounts(overall_cent=200_000, performance_cent=100_000, trivial_cent=10_000),
+        ORDERED_ITEMS,
+        DIRECTIONS,
+    ) == current
 
 
 @pytest.mark.parametrize(

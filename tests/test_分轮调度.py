@@ -31,7 +31,7 @@ def _start_blind_run(tmp_path: Path, name: str = "case") -> Path:
     root = tmp_path / name
     root.mkdir()
     source = write_ai_end_to_end_case(root)
-    preflight = run_preflight([source], ("1000000", "750000", "50000"), root)
+    preflight = run_preflight([source], ("1000000", "50000", "10000"), root)
     confirm_cash_scope(preflight.run_dir, preflight.recommended_cash_decisions)
     mark_dictionary_complete(preflight.run_dir)
     run_classification(preflight.run_dir)

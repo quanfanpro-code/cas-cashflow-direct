@@ -1201,5 +1201,49 @@ def test_pledge_status_change_requires_period_specific_scope_cleanup() -> None:
     assert candidate.account_key in scope.excluded_keys
 
 
+def test_unique_amount_selection_without_summary_is_not_marked_summary_dependent() -> None:
+    entries = (
+        _component_entry(1, "V-AMT-SELECT", "1002 银行存款", debit_cent=1_500, summary="共同结算", retained_side="cash"),
+        _component_entry(2, "V-AMT-SELECT", "1002 银行存款", credit_cent=500, summary="共同结算", retained_side="cash"),
+        _component_entry(3, "V-AMT-SELECT", "应付账款_甲", debit_cent=600, item="购买商品、接受劳务支付的现金", summary="共同结算"),
+        _component_entry(4, "V-AMT-SELECT", "应付账款_乙", debit_cent=400, item="购买商品、接受劳务支付的现金", summary="共同结算"),
+        _component_entry(5, "V-AMT-SELECT", "应付账款_丙", debit_cent=250, item="购买商品、接受劳务支付的现金", summary="共同结算"),
+    )
+    proposal = discover_cash_scope(entries)
+    scope = confirm_cash_scope(
+        proposal, {candidate.account_key: "include" for candidate in proposal.candidates}
+    )
+
+    result = build_cashflow_components(
+        entries,
+        scope,
+        structure_selections={"V-AMT-SELECT": ("E3", "E4")},
+        structure_selection_basis={"V-AMT-SELECT": "existing_evidence"},
+    )
+
+    assert len(result.components) == 2
+    assert all("structure_pending" not in c.anomalies for c in result.components)
+    assert all("path_depends_on_summary" not in c.anomalies for c in result.components)
+
+
+def test_classification_uses_pairing_independence_and_still_deduplicates_facts() -> None:
+    from cashflow_direct.models import CashflowComponent
+
+    base = CashflowComponent(
+        component_id="CMP-INDEP",
+        voucher_key="V-INDEP",
+        summary="支付设备款购建生产线",
+        cash_delta_cent=-10_000,
+        counterpart_accounts=("在建工程_生产线设备",),
+    )
+    independent = _classify(base)
+    summary_bound = _classify(replace(base, anomalies=("path_depends_on_summary",)))
+
+    assert independent.evidence_score == 90
+    assert independent.sources_independent is True
+    assert summary_bound.evidence_score == 45
+    assert summary_bound.sources_independent is False
+
+
 if __name__ == "__main__":
     unittest.main()

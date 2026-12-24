@@ -46,7 +46,9 @@
       "blank_low_single": 0,
       "blank_55_single": 55,
       "blank_70_single": 70,
-      "blank_90_single": 90
+      "blank_90_single": 90,
+      "blank_70_first_a": 70,
+      "blank_90_first_a": 90
     }
   },
   "normal_action_matrix": {
@@ -75,17 +77,21 @@
       "90": {"M0": ["automatic_change", ""], "M1": ["ai_review", "valid_original_change"], "M2": ["double_ai_review", "valid_original_change"], "M3": ["human_decision", ""]}
     },
     "blank": {
-      "0":  {"M0": ["ai_review", "blank_low_single"], "M1": ["double_ai_review", "blank_low_majority"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
-      "10": {"M0": ["ai_review", "blank_low_single"], "M1": ["double_ai_review", "blank_low_majority"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
-      "20": {"M0": ["ai_review", "blank_low_single"], "M1": ["double_ai_review", "blank_low_majority"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
-      "25": {"M0": ["ai_review", "blank_low_single"], "M1": ["double_ai_review", "blank_low_majority"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
-      "35": {"M0": ["ai_review", "blank_low_single"], "M1": ["double_ai_review", "blank_low_majority"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
-      "45": {"M0": ["ai_review", "blank_low_single"], "M1": ["double_ai_review", "blank_low_majority"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
-      "50": {"M0": ["ai_review", "blank_low_single"], "M1": ["double_ai_review", "blank_low_majority"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
-      "55": {"M0": ["ai_review", "blank_55_single"], "M1": ["ai_review", "blank_55_single"], "M2": ["double_ai_review", "blank_55_double"], "M3": ["human_decision", ""]},
-      "70": {"M0": ["automatic_fill", ""], "M1": ["ai_review", "blank_70_single"], "M2": ["ai_review", "blank_70_single"], "M3": ["human_decision", ""]},
-      "90": {"M0": ["automatic_fill", ""], "M1": ["ai_review", "blank_90_single"], "M2": ["ai_review", "blank_90_single"], "M3": ["ai_review", "blank_90_single"]}
+      "0":  {"M0": ["automatic_fill", "blank_low_system"], "M1": ["ai_review", "blank_low_single"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
+      "10": {"M0": ["automatic_fill", "blank_low_system"], "M1": ["ai_review", "blank_low_single"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
+      "20": {"M0": ["automatic_fill", "blank_low_system"], "M1": ["ai_review", "blank_low_single"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
+      "25": {"M0": ["automatic_fill", "blank_low_system"], "M1": ["ai_review", "blank_low_single"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
+      "35": {"M0": ["automatic_fill", "blank_low_system"], "M1": ["ai_review", "blank_low_single"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
+      "45": {"M0": ["automatic_fill", ""], "M1": ["automatic_fill", ""], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
+      "50": {"M0": ["automatic_fill", ""], "M1": ["automatic_fill", ""], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]},
+      "55": {"M0": ["automatic_fill", ""], "M1": ["automatic_fill", ""], "M2": ["ai_review", "blank_55_single"], "M3": ["human_decision", ""]},
+      "70": {"M0": ["automatic_fill", ""], "M1": ["automatic_fill", ""], "M2": ["ai_review", "blank_70_single"], "M3": ["human_decision", ""]},
+      "90": {"M0": ["automatic_fill", ""], "M1": ["automatic_fill", ""], "M2": ["ai_review", "blank_90_single"], "M3": ["ai_review", "blank_90_single"]}
     }
+  },
+  "blank_routing": {
+    "m0_direction_original_auto_scores": [70, 90],
+    "m2_uplift_first_a_policies": {"blank_70_single": "blank_70_first_a", "blank_90_single": "blank_90_first_a"}
   },
   "forced_routes": {
     "invalid_input": {"all": ["isolate_invalid_input", ""]},
@@ -101,11 +107,20 @@
     },
     "source_conflict": {
       "valid_original": {"M0": ["automatic_keep", ""], "M1": ["automatic_keep", ""], "M2": ["ai_review", "valid_original_retention"], "M3": ["human_decision", ""]},
-      "blank": {"M0": ["ai_review", "blank_low_single"], "M1": ["double_ai_review", "blank_low_majority"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]}
+      "blank": {"M0": ["ai_review", "blank_low_single"], "M1": ["ai_review", "blank_low_single"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]}
     },
     "business_conflict": {
       "valid_original": {"M0": ["automatic_keep", ""], "M1": ["automatic_keep", ""], "M2": ["automatic_keep", ""], "M3": ["human_decision", ""]},
       "blank": {"M0": ["human_decision", ""], "M1": ["human_decision", ""], "M2": ["human_decision", ""], "M3": ["human_decision", ""]}
+    },
+    "direction_incompatible": {
+      "blank": {"M0": ["ai_review", "blank_low_single"], "M1": ["ai_review", "blank_low_single"], "M2": ["ai_review", "blank_low_single"], "M3": ["ai_review", "blank_low_single"]}
+    },
+    "direction_incompatible_low_system": {
+      "blank": {"M0": ["automatic_fill", "blank_low_system"]}
+    },
+    "blank_non_unique": {
+      "blank": {"M0": ["automatic_fill", "blank_low_system"], "M1": ["ai_review", "blank_low_single"], "M2": ["double_ai_review", "blank_low_majority"], "M3": ["human_decision", ""]}
     }
   },
   "fallback": {
@@ -113,7 +128,8 @@
     "eligible_unresolved_actions": ["human_decision", "isolate_invalid_input"],
     "known_direction_statuses": ["compatible", "incompatible"],
     "source_priority_on_tie": ["account_path", "summary"],
-    "candidate_priority": ["source_preferred", "existing_system_preferred", "statement_order", "direction_other_operating"],
+    "system_low_policy": "blank_low_system",
+    "candidate_priority": ["unique_compatible", "source_preferred", "existing_system_preferred", "source_unique", "direction_other_operating"],
     "direction_default_items": {"inflow": "CFO-03", "outflow": "CFO-07"}
   }
 }

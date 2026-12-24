@@ -69,6 +69,7 @@ class CashflowComponent:
     source_file_ids: tuple[str, ...] = ()
     original_counterpart_accounts: tuple[str, ...] = ()
     account_mapping_status: str = "confirmed"
+    pairing_independence_restored: bool = False
 
     @property
     def original_flow_item(self) -> str:

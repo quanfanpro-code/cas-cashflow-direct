@@ -263,7 +263,7 @@ def plan_from_agent_proposal(entries: Sequence[NormalizedEntry], cash_entry_ids:
     return plan
 
 
-def _business_groups(rows, cash, policy):
+def _business_groups(rows, cash, policy, *, use_summary: bool = True):
     """只表达可证明的现金份额；多来源、多性质不得任意顺序分摊。"""
     amount = sum(_balance(r) for r in cash)
     if not rows or not amount or sum(_balance(r) for r in rows) != -amount:
@@ -271,7 +271,7 @@ def _business_groups(rows, cash, policy):
     if any(_balance(r) * amount <= 0 for r in cash):
         return ()
     payroll = [r for r in rows if _has(r.account_name, policy["payroll_accounts"])]
-    if payroll and (all(_has(r.summary, policy["payroll_terms"]) for r in payroll)
+    if payroll and ((use_summary and all(_has(r.summary, policy["payroll_terms"]) for r in payroll))
                     or _reciprocal_coverage(payroll, cash)):
         main = payroll
         offsets = [r for r in rows if r not in main]
@@ -280,7 +280,7 @@ def _business_groups(rows, cash, policy):
                        for r in offsets)):
             return ()
         parts = [(main, offsets)]
-    elif (len(cash) == 1
+    elif (use_summary and len(cash) == 1
           and len([r for r in rows if _balance(r) * amount < 0]) == 1
           and any(_balance(r) * amount > 0 for r in rows)
           and (next(r for r in rows if _balance(r) * amount < 0).summary == cash[0].summary
@@ -294,8 +294,8 @@ def _business_groups(rows, cash, policy):
         offsets = [r for r in rows if r not in main]
         parts = [(main, offsets)]
     elif all(_balance(r) * amount < 0 for r in rows):
-        same_business = len({(r.summary, r.account_name) for r in rows}) == 1
-        vat_companion = (len({r.summary for r in rows}) == 1
+        same_business = use_summary and len({(r.summary, r.account_name) for r in rows}) == 1
+        vat_companion = (use_summary and len({r.summary for r in rows}) == 1
                          and any(_has(r.account_name, policy["vat_accounts"]) for r in rows))
         debt_interest = (any(_has(r.account_name, policy["principal_accounts"]) for r in rows)
                          and any(_has(r.account_name, policy["interest_accounts"]) for r in rows))
@@ -304,7 +304,7 @@ def _business_groups(rows, cash, policy):
             parts = [(rows, [])]
         elif len(cash) == 1:
             parts = [([r], []) for r in rows]
-        elif len({(r.summary, r.account_name) for r in rows}) == 1:
+        elif use_summary and len({(r.summary, r.account_name) for r in rows}) == 1:
             parts = [(rows, [])]
         else:
             return ()
@@ -319,9 +319,9 @@ def _business_groups(rows, cash, policy):
         offset_ids = tuple(r.entry_id for r in offsets)
         evidence = []
         for row in (*main, *offsets):
-            if row.summary in {r.summary for r in cash}:
+            if use_summary and row.summary in {r.summary for r in cash}:
                 relation = "same_summary"
-            elif re.search(str(policy["on_behalf_pattern"]), row.summary):
+            elif use_summary and re.search(str(policy["on_behalf_pattern"]), row.summary):
                 relation = "on_behalf_same_payee"
             elif row in offsets:
                 relation = "payroll_deduction_same_object"
@@ -333,7 +333,7 @@ def _business_groups(rows, cash, policy):
     return tuple(result)
 
 
-def _equivalent_source_groups(business_rows, cash, policy, assigned):
+def _equivalent_source_groups(business_rows, cash, policy, assigned, *, use_summary: bool = True):
     """仅来源全行相同时消除行号歧义，每笔业务和现金记录仍分别保留。"""
     source_classes = defaultdict(list)
     for source in cash:
@@ -366,7 +366,7 @@ def _equivalent_source_groups(business_rows, cash, policy, assigned):
     result = []
     for key, members in business_rows.items():
         sources = assigned[key]
-        groups = _business_groups(members, sources, policy)
+        groups = _business_groups(members, sources, policy, use_summary=use_summary)
         if len(groups) != 1:
             return ()
         group = groups[0]
@@ -379,14 +379,14 @@ def _equivalent_source_groups(business_rows, cash, policy, assigned):
     return tuple(result)
 
 
-def _reciprocal_counterpart_groups(rows, cash, policy, *, allow_partial=False):
+def _reciprocal_counterpart_groups(rows, cash, policy, *, allow_partial=False, use_summary=True):
     """双方所填对方一级互相对应，且逐来源金额配对唯一时，采用显式分录关系。"""
     if not rows or not cash:
         return ()
-    if ((len({(row.summary, row.account_name) for row in rows}) == 1
+    if (((use_summary and len({(row.summary, row.account_name) for row in rows}) == 1)
          or all(_has(row.account_name, policy["payroll_accounts"]) for row in rows))
             and _reciprocal_coverage(rows, cash)):
-        groups = _business_groups(rows, cash, policy)
+        groups = _business_groups(rows, cash, policy, use_summary=use_summary)
         cash_ids = {source.entry_id for source in cash}
         return tuple(StructureBusinessGroup(
             group.group_id, group.main_entry_ids, group.settlement_entry_ids,
@@ -399,7 +399,7 @@ def _reciprocal_counterpart_groups(rows, cash, policy, *, allow_partial=False):
     for row in rows:
         key = (("explicit_staff_settlement", "")
                if _has(row.account_name, policy["payroll_accounts"])
-               else (row.summary, row.account_name))
+               else (row.summary if use_summary else "", row.account_name))
         business_rows[key].append(row)
     cash_by_business = defaultdict(list)
     pending_sources = list(cash)
@@ -416,7 +416,7 @@ def _reciprocal_counterpart_groups(rows, cash, policy, *, allow_partial=False):
                                 and _balance(source) == -_balance(row) != 0
                                 for row in members)):
                     matches.add(key)
-            exact_summaries = {key for key in matches if key[0] == source.summary}
+            exact_summaries = ({key for key in matches if key[0] == source.summary} if use_summary else set())
             if exact_summaries:
                 matches = exact_summaries
             if len(matches) == 1:
@@ -424,14 +424,14 @@ def _reciprocal_counterpart_groups(rows, cash, policy, *, allow_partial=False):
                 pending_sources.remove(source)
                 progressed = True
         if not progressed:
-            equivalent = _equivalent_source_groups(business_rows, pending_sources, policy, cash_by_business)
+            equivalent = _equivalent_source_groups(business_rows, pending_sources, policy, cash_by_business, use_summary=use_summary)
             if equivalent or not allow_partial:
                 return equivalent
             break
     result = []
     for key, members in business_rows.items():
         sources = cash_by_business[key]
-        groups = _business_groups(members, sources, policy)
+        groups = _business_groups(members, sources, policy, use_summary=use_summary)
         if len(groups) != 1:
             if allow_partial:
                 continue
@@ -447,7 +447,7 @@ def _reciprocal_counterpart_groups(rows, cash, policy, *, allow_partial=False):
 
 
 def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids: Sequence[str],
-                              policy: Mapping[str, object]) -> StructureSearchResult:
+                              policy: Mapping[str, object], *, use_summary: bool = True) -> StructureSearchResult:
     rows = tuple(sorted(entries, key=lambda r: r.entry_id))
     cash_ids = set(cash_entry_ids)
     if (not rows or not cash_ids or len({r.entry_id for r in rows}) != len(rows)
@@ -492,7 +492,7 @@ def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids
     excluded = []
     explicit_ids = set()
 
-    summary_plan = _balanced_summary_plan(rows, cash_ids, policy)
+    summary_plan = _balanced_summary_plan(rows, cash_ids, policy) if use_summary else None
     if summary_plan is not None:
         return StructureSearchResult(
             summary_plan, (summary_plan,), True,
@@ -505,8 +505,8 @@ def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids
     explicit_noncash = defaultdict(list)
     for row in noncash:
         counterpart = split_account_levels(row.counterpart_name)[:1]
-        if counterpart and counterpart not in cash_level1s and row.summary:
-            explicit_noncash[row.summary].append(row)
+        if counterpart and counterpart not in cash_level1s and (row.summary or not use_summary):
+            explicit_noncash[row.summary if use_summary else ""].append(row)
     def exclude_balanced_explicit_groups():
         for candidates in explicit_noncash.values():
             group = tuple(row for row in candidates if row.entry_id not in explicit_ids)
@@ -571,7 +571,7 @@ def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids
     noncash = [row for row in noncash if row.entry_id not in explicit_ids]
     accrual_groups = defaultdict(list)
     for row in noncash:
-        if (_has(row.summary, policy["accrual_terms"])
+        if (use_summary and _has(row.summary, policy["accrual_terms"])
                 and row.summary not in {r.summary for r in cash}):
             accrual_groups[row.summary].append(row)
     cash_summaries = {row.summary for row in cash}
@@ -583,11 +583,11 @@ def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids
     excluded_ids = {i for g in excluded for i in g.entry_ids}
     noncash = [r for r in noncash if r.entry_id not in excluded_ids]
     shortest_cash_summary = min(cash_summaries, key=len)
-    if (noncash and cash and not any(row.counterpart_name for row in (*noncash, *cash))
+    if (use_summary and noncash and cash and not any(row.counterpart_name for row in (*noncash, *cash))
             and all(row.summary.startswith(shortest_cash_summary) for row in cash)
             and all(_has(row.summary, policy["payroll_terms"]) for row in cash)
             and any(_has(row.account_name, policy["payroll_accounts"]) for row in noncash)):
-        direct = _business_groups(noncash, cash, policy)
+        direct = _business_groups(noncash, cash, policy, use_summary=use_summary)
         if direct:
             plan = _plan(voucher, direct, excluded, rows, cash)
             if (not plan.unresolved_entry_ids and not plan.pending_cash_shares
@@ -596,7 +596,7 @@ def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids
                     plan, (plan,), True, "薪酬主项、代扣结算与全部现金来源完整闭合",
                 )
     if len(cash) == 1 and noncash:
-        direct = _business_groups(noncash, cash, policy)
+        direct = _business_groups(noncash, cash, policy, use_summary=use_summary)
         if len(direct) == 1 and direct[0].settlement_entry_ids:
             plan = _plan(voucher, direct, excluded, rows, cash)
             if (not plan.unresolved_entry_ids and not plan.pending_cash_shares
@@ -604,7 +604,7 @@ def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids
                 return StructureSearchResult(
                     plan, (plan,), True, "同摘要结算主项及抵付行完整闭合",
                 )
-    reciprocal_groups = _reciprocal_counterpart_groups(noncash, cash, policy, allow_partial=True)
+    reciprocal_groups = _reciprocal_counterpart_groups(noncash, cash, policy, allow_partial=True, use_summary=use_summary)
     if reciprocal_groups:
         reciprocal_plan = _plan(voucher, reciprocal_groups, excluded, rows, cash)
         if not validate_structure_plan(reciprocal_plan, rows, cash_ids):
@@ -619,12 +619,16 @@ def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids
             )
     cash_groups = defaultdict(list)
     for row in cash:
-        cash_groups[(row.summary, 1 if _balance(row) > 0 else -1)].append(row)
+        cash_groups[((row.summary if use_summary else ""), 1 if _balance(row) > 0 else -1)].append(row)
     keys = sorted(cash_groups)
     edges = []
     for row in noncash:
         targets = []
         for index, (summary, direction) in enumerate(keys):
+            if not use_summary:
+                if _balance(row) * direction < 0:
+                    targets.append(index)
+                continue
             exact = bool(summary) and row.summary == summary
             on_behalf = (bool(re.search(str(policy["on_behalf_pattern"]), row.summary))
                          and re.sub(str(policy["on_behalf_pattern"]), "", row.summary) == summary)
@@ -658,7 +662,7 @@ def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids
             groups = []
             for index, key in enumerate(keys):
                 members = [row for row, target in zip(noncash, assignment) if target == index]
-                groups.extend(_business_groups(members, cash_groups[key], policy))
+                groups.extend(_business_groups(members, cash_groups[key], policy, use_summary=use_summary))
             candidate = _plan(voucher, groups, excluded, rows, cash)
             if not candidate.unresolved_entry_ids and not candidate.pending_cash_shares:
                 candidates.append(candidate)
@@ -680,7 +684,7 @@ def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids
                 if any(index in choices and len(choices) != 1 for choices in edges):
                     continue
                 members = [r for r, choices in zip(noncash, edges) if choices == (index,)]
-                groups.extend(_business_groups(members, cash_groups[key], policy))
+                groups.extend(_business_groups(members, cash_groups[key], policy, use_summary=use_summary))
         plan = _plan(voucher, groups, excluded, rows, cash)
         reason = ("关系搜索未完成，不能判定唯一" if not complete else
                   "存在无业务关联依据、金额不闭合或现金来源无法唯一分配的分录")

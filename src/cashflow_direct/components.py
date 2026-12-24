@@ -637,11 +637,20 @@ def _minimum_amount_row_combinations(
     )
 
 
+def _group_pairing_signature(main_ids, settlement_ids, cash_shares) -> tuple:
+    return (
+        frozenset(main_ids),
+        frozenset(settlement_ids),
+        tuple(sorted((s.entry_id, s.amount_cent) for s in cash_shares)),
+    )
+
+
 def _voucher_components(
     voucher_key: str,
     entries: list[NormalizedEntry],
     cash_entries: list[NormalizedEntry],
     selected_entry_ids: tuple[str, ...] = (),
+    use_summary: bool = True,
 ) -> tuple[list[CashflowComponent], list[InternalTransferLeg]]:
     noncash = [entry for entry in entries if entry not in cash_entries]
     imbalance = sum(entry.debit_cent - entry.credit_cent for entry in entries)
@@ -658,7 +667,7 @@ def _voucher_components(
     labeled = [entry for entry in noncash if entry.original_flow_item]
     positions = {entry.entry_id: position for position, entry in enumerate(entries)}
 
-    if len(cash_entries) > 1 and all(entry.summary for entry in cash_entries):
+    if use_summary and len(cash_entries) > 1 and all(entry.summary for entry in cash_entries):
         matched_groups = tuple(
             (
                 cash_entry,
@@ -833,7 +842,8 @@ def _voucher_components(
         )
     )
     if (
-        SINGLE_CASH_SAME_SUMMARY_EXACT_MATCH
+        use_summary
+        and SINGLE_CASH_SAME_SUMMARY_EXACT_MATCH
         and len(cash_entries) == 1
         and cash_entries[0].summary
         and not labeled
@@ -1294,20 +1304,41 @@ def build_cashflow_components(
                     used_agent_plans.add(voucher_key)
                 structure_plans.append(plan)
                 by_id = {row.entry_id: row for row in voucher_entries}
+                non_summary_group_signatures: list[tuple] = []
+                if plan.business_groups:
+                    non_summary_search = resolve_voucher_structure(
+                        voucher_entries, tuple(row.entry_id for row in cash_entries),
+                        _COMPONENT_POLICY["relations"], use_summary=False,
+                    )
+                    if non_summary_search.search_complete and not non_summary_search.plan.pending_cash_shares:
+                        non_summary_group_signatures = [
+                            _group_pairing_signature(g.main_entry_ids, g.settlement_entry_ids, g.cash_shares)
+                            for g in non_summary_search.plan.business_groups
+                        ]
                 for group in plan.business_groups:
                     main = [by_id[key] for key in group.main_entry_ids]
                     cash_rows = [by_id[s.entry_id] for s in group.cash_shares]
                     labels = tuple(sorted({r.original_flow_item for r in (*main, *cash_rows) if r.original_flow_item}))
+                    group_signature = _group_pairing_signature(
+                        group.main_entry_ids, group.settlement_entry_ids, group.cash_shares
+                    )
+                    independent_pairing = (
+                        not group.entry_shares
+                        and non_summary_group_signatures.count(group_signature) == 1
+                    )
                     component = CashflowComponent(
                         component_id=stable_id("CMP", voucher_key, group.group_id),
                         voucher_key=voucher_key,
                         summary=main[0].summary,
                         cash_delta_cent=sum(s.amount_cent for s in group.cash_shares),
                         counterpart_accounts=tuple(dict.fromkeys(r.account_name for r in main)),
+                        pairing_independence_restored=independent_pairing,
                         original_item_text="；".join(labels),
                         source_keys=tuple(sorted({*group.main_entry_ids, *group.settlement_entry_ids,
                                                   *(s.entry_id for s in group.cash_shares)})),
-                        anomalies=tuple(dict.fromkeys(("path_depends_on_summary",
+                        anomalies=tuple(dict.fromkeys((*(
+                            tuple() if independent_pairing else ("path_depends_on_summary",)
+                        ),
                             *(("original_item_conflict",) if len(labels) > 1 else ()),
                             *(issue for r in (*main, *cash_rows) for issue in r.input_issues)))),
                     )
@@ -1376,17 +1407,29 @@ def build_cashflow_components(
                 and structure_selection_basis.get(voucher_key)
                 != "independent_external"
             ):
-                annotated = [
-                    replace(
-                        item,
-                        anomalies=tuple(
-                            dict.fromkeys(
-                                (*item.anomalies, "path_depends_on_summary")
-                            )
-                        ),
+                non_summary_built, _ = _voucher_components(
+                    voucher_key, voucher_entries, cash_entries, (), use_summary=False
+                )
+                cash_ids = {row.entry_id for row in cash_entries}
+                refreshed_annotated = []
+                for item in annotated:
+                    item_noncash = frozenset(k for k in item.source_keys if k not in cash_ids)
+                    matches = [
+                        candidate
+                        for candidate in non_summary_built
+                        if frozenset(k for k in candidate.source_keys if k not in cash_ids) == item_noncash
+                        and frozenset(k for k in candidate.source_keys if k in cash_ids)
+                        == frozenset(k for k in item.source_keys if k in cash_ids)
+                        and candidate.cash_delta_cent == item.cash_delta_cent
+                        and set(candidate.counterpart_accounts) == set(item.counterpart_accounts)
+                    ]
+                    refreshed_annotated.append(
+                        replace(item, pairing_independence_restored=True) if len(matches) == 1 else replace(
+                            item,
+                            anomalies=tuple(dict.fromkeys((*item.anomalies, "path_depends_on_summary"))),
+                        )
                     )
-                    for item in annotated
-                ]
+                annotated = refreshed_annotated
             components.extend(annotated)
             excluded.extend(internal)
             continue

@@ -1095,7 +1095,7 @@ class PipelineTests(unittest.TestCase):
             root = Path(tmp)
             preflight = run_preflight(
                 [write_ai_batch_case(root)],
-                ("100000000", "75000000", "50000"),
+                ("100000000", "50000", "10000"),
                 root,
             )
             confirm_cash_scope(
@@ -1537,7 +1537,7 @@ class PipelineTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = write_ai_end_to_end_case(root)
-            preflight = run_preflight([source], ("1000000", "750000", "50000"), root)
+            preflight = run_preflight([source], ("1000000", "50000", "10000"), root)
             confirm_cash_scope(
                 preflight.run_dir, preflight.recommended_cash_decisions
             )
@@ -1648,7 +1648,7 @@ class PipelineTests(unittest.TestCase):
             root = Path(tmp)
             preflight = run_preflight(
                 [write_ai_end_to_end_case(root)],
-                ("1000000", "750000", "50000"),
+                ("1000000", "50000", "10000"),
                 root,
             )
             confirm_cash_scope(
@@ -2363,6 +2363,181 @@ def test_preflight_asks_statement_period_when_statement_has_no_date(tmp_path):
         statement_period_end="2026-11-30",
     )
     assert result.run_dir.exists()
+
+
+def _write_blank_vat_and_base_case(root: Path) -> Path:
+    path = root / "匿名低额税额与基础.xlsx"
+    workbook = Workbook()
+    detail = workbook.active
+    detail.title = "序时账"
+    detail.append(["日期", "凭证号", "摘要", "科目", "借方", "贷方", "流量金额", "现流项目"])
+    detail.append(["2026-01-03", "记-3", "支付材料含税款", "1002 银行存款", None, 113, None, "购买商品、接受劳务支付的现金"])
+    detail.append(["2026-01-03", "记-3", "支付材料款", "应付账款_材料供应商", 100, None, 100, "购买商品、接受劳务支付的现金"])
+    detail.append(["2026-01-03", "记-3", "支付材料进项税", "应交税费_应交增值税_进项税额", 13, None, 13, "支付的各项税费"])
+    balances = workbook.create_sheet("现金余额资料")
+    balances.append(["项目", "金额"])
+    balances.append(["期初现金及现金等价物余额", 113])
+    balances.append(["期末现金及现金等价物余额", 0])
+    balances.append(["汇率变动对现金及现金等价物的影响", 0])
+    workbook.save(path)
+    workbook.close()
+    return path
+
+
+def test_initial_low_fallback_settles_base_then_vat_follows_without_ai(tmp_path, monkeypatch) -> None:
+    source = _write_blank_vat_and_base_case(tmp_path)
+    preflight = run_preflight(
+        [source], ("10000", "500", "200"), output_parent=tmp_path
+    )
+    confirm_cash_scope(preflight.run_dir, preflight.recommended_cash_decisions)
+    mark_dictionary_complete(preflight.run_dir)
+
+    def fake_classify(components, *_args, **_kwargs):
+        result = []
+        for comp in components:
+            is_vat = any("进项税" in account for account in comp.counterpart_accounts)
+            candidate = "CFO-06" if is_vat else "CFO-04"
+            result.append(
+                ClassificationDecision(
+                    component_id=comp.component_id,
+                    system_item_id=candidate,
+                    system_item_name="支付的各项税费" if is_vat else "购买商品、接受劳务支付的现金",
+                    normal_direction="outflow",
+                    matched_rule_id="TEST",
+                    reason="构造低额待兜底候选",
+                    evidence_level="low",
+                    resolved=False,
+                    evidence_score=20,
+                    candidate_item_ids=(candidate,),
+                    summary_candidate_item_ids=(candidate,),
+                    account_path_candidate_item_ids=(candidate,),
+                    original_item_state="blank",
+                    summary_quality=10,
+                    account_path_quality=10,
+                    candidate_status="available",
+                )
+            )
+        return tuple(result)
+
+    monkeypatch.setattr(pipeline_module, "classify_all", fake_classify)
+    classified = run_classification(preflight.run_dir)
+
+    state_path = preflight.run_dir / "计算留痕数据" / "运行状态.json"
+    state = json.loads(state_path.read_text(encoding="utf-8-sig"))
+    by_id = {item["component_id"]: item for item in state["decisions"]}
+    vat = next(item for item in state["decisions"] if item["vat_relation_status"] == "unique")
+    base = by_id[vat["vat_base_component_id"]]
+
+    assert state["ai_tasks"] == []
+    assert classified.status == "consistency_completed"
+    assert base["resolved"] is True and base["decision_source"] == "system_low_amount_fallback"
+    assert vat["resolved"] is True
+    assert vat["decision_action"] == "vat_follow_base"
+    assert vat["system_item_id"] == base["system_item_id"]
+
+
+def test_last_m1_low_single_ai_without_valid_directional_vote_uses_fallback_and_finishes(
+    tmp_path, monkeypatch
+) -> None:
+    source = tmp_path / "匿名单笔低额付款.xlsx"
+    workbook = Workbook()
+    detail = workbook.active
+    detail.title = "序时账"
+    detail.append(["日期", "凭证号", "摘要", "科目", "借方", "贷方"])
+    detail.append(["2026-01-04", "记-4", "匿名杂项付款", "1002 银行存款", None, 20])
+    detail.append(["2026-01-04", "记-4", "匿名杂项付款", "应付账款_供应商", 20, None])
+    balances = workbook.create_sheet("现金余额资料")
+    balances.append(["项目", "金额"])
+    balances.append(["期初现金及现金等价物余额", 20])
+    balances.append(["期末现金及现金等价物余额", 0])
+    balances.append(["汇率变动对现金及现金等价物的影响", 0])
+    workbook.save(source)
+    workbook.close()
+    preflight = run_preflight(
+        [source], ("10000", "500", "10"), output_parent=tmp_path
+    )
+    confirm_cash_scope(preflight.run_dir, preflight.recommended_cash_decisions)
+    mark_dictionary_complete(preflight.run_dir)
+
+    def fake_classify(components, *_args, **_kwargs):
+        return tuple(
+            ClassificationDecision(
+                component_id=comp.component_id,
+                system_item_id="CFO-04",
+                system_item_name="购买商品、接受劳务支付的现金",
+                normal_direction="outflow",
+                matched_rule_id="TEST",
+                reason="构造M1低分空白原项目",
+                evidence_level="low",
+                resolved=False,
+                evidence_score=20,
+                candidate_item_ids=("CFO-04",),
+                summary_candidate_item_ids=("CFO-04",),
+                account_path_candidate_item_ids=("CFO-04",),
+                original_item_state="blank",
+                summary_quality=10,
+                account_path_quality=10,
+                candidate_status="available",
+            )
+            for comp in components
+        )
+
+    monkeypatch.setattr(pipeline_module, "classify_all", fake_classify)
+    classified = run_classification(preflight.run_dir)
+    state_path = preflight.run_dir / "计算留痕数据" / "运行状态.json"
+    state = json.loads(state_path.read_text(encoding="utf-8-sig"))
+    tasks = state["ai_tasks"]
+    assert classified.status == "waiting_ai"
+    assert len(tasks) == 1
+
+    task = tasks[0]
+    summary_text = task["context"].split("摘要原文：", 1)[1].split("；", 1)[0]
+    path_text = task["context"].split("完整对方科目路径：", 1)[1].split("；", 1)[0]
+    payload = {
+        "task_id": task["task_id"],
+        "component_id": task["component_id"],
+        "summary": {
+            "candidate_item_id": "CFO-04",
+            "quality": "medium",
+            "basis_text": summary_text,
+            "classification_facts": ["action:payment"],
+            "conflict": False,
+        },
+        "account_path": {
+            "candidate_item_id": "CFO-04",
+            "quality": "weak",
+            "basis_text": path_text,
+            "classification_facts": ["account:payable"],
+            "conflict": False,
+        },
+        "sources_independent": True,
+        "business_conflict": False,
+        "direction_status": "incompatible",
+        "reason": "AI仍认为收付方向不符",
+        "alternative_item_ids": [],
+        "note_ids": [],
+        "review_round": "single",
+        "reviewer_id": "anonymous-reviewer",
+        "model_id": "anonymous-model",
+        "reviewed_at": "2026-12-24T12:00:00+08:00",
+        "prior_result_difference": "首轮复核",
+    }
+    result_path = tmp_path / "匿名AI低额复核结果.jsonl"
+    result_path.write_text(
+        json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8-sig"
+    )
+
+    imported = import_ai_results(preflight.run_dir, result_path)
+    state = json.loads(state_path.read_text(encoding="utf-8-sig"))
+
+    assert imported.status == "AI 已完成"
+    assert imported.missing_count == 0
+    assert state["stage"] == "consistency_completed"
+    assert len(state["ai_tasks"]) == 1
+    for decision in state["decisions"]:
+        assert decision["resolved"] is True
+        assert decision["decision_action"] == "automatic_fill"
+        assert decision["decision_source"] == "system_low_amount_fallback"
 
 
 if __name__ == "__main__":

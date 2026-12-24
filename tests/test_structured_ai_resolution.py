@@ -935,6 +935,195 @@ def test_valid_original_blind_double_followup_disagreement_keeps_original() -> N
     assert resolved.system_item_id == "CFO-01"
 
 
+def test_blank_m2_55_single_review_fills_only_at_recalculated_55() -> None:
+    decision = _decision(
+        original_state="blank",
+        materiality="M2",
+        action="ai_review",
+        review_policy="blank_55_single",
+    )
+    filled = resolve_structured_ai_results(
+        (decision,),
+        (_task("AI-1"),),
+        (_result("AI-1", summary_quality=EvidenceQuality.STRONG, account_quality=EvidenceQuality.WEAK),),
+        ITEM_NAMES,
+        ITEM_DIRECTIONS,
+    )[0]
+    missed = resolve_structured_ai_results(
+        (decision,),
+        (_task("AI-1"),),
+        (_result("AI-1", summary_quality=EvidenceQuality.MEDIUM, account_quality=EvidenceQuality.MEDIUM),),
+        ITEM_NAMES,
+        ITEM_DIRECTIONS,
+    )[0]
+
+    assert filled.resolved is True
+    assert filled.decision_action == "automatic_fill"
+    assert filled.evidence_score == 55
+    assert missed.resolved is False
+    assert missed.decision_action == "human_decision"
+
+
+def test_blank_m2_55_single_review_technical_failure_does_not_add_blind_review() -> None:
+    decision = _decision(
+        original_state="blank",
+        materiality="M2",
+        action="ai_review",
+        review_policy="blank_55_single",
+    )
+    result = resolve_structured_ai_results(
+        (decision,),
+        (_task("AI-1"),),
+        (),
+        ITEM_NAMES,
+        ITEM_DIRECTIONS,
+        failed_task_ids={"AI-1"},
+    )[0]
+
+    assert result.resolved is False
+    assert result.decision_action == "human_decision"
+
+
+@pytest.mark.parametrize(
+    "bad_result",
+    [
+        {"direction_status": "incompatible"},
+        {"business_conflict": True},
+        {"conflict": True},
+    ],
+)
+def test_blank_m1_low_single_review_fills_valid_directional_vote_else_exits_without_more_ai(
+    bad_result: dict,
+) -> None:
+    good_decision = _decision(
+        original_state="blank",
+        materiality="M1",
+        action="ai_review",
+        review_policy="blank_low_single",
+    )
+    filled = resolve_structured_ai_results(
+        (good_decision,),
+        (_task("AI-1"),),
+        (_result("AI-1", summary_quality=EvidenceQuality.MEDIUM, account_quality=EvidenceQuality.WEAK),),
+        ITEM_NAMES,
+        ITEM_DIRECTIONS,
+    )[0]
+    assert filled.resolved is True
+    assert filled.decision_action == "automatic_fill"
+    assert filled.evidence_score == 35
+
+    unresolved = resolve_structured_ai_results(
+        (good_decision,),
+        (_task("AI-1"),),
+        (_result("AI-1", summary_quality=EvidenceQuality.MEDIUM, account_quality=EvidenceQuality.WEAK, **bad_result),),
+        ITEM_NAMES,
+        ITEM_DIRECTIONS,
+    )[0]
+    assert unresolved.decision_action == "human_decision"
+    assert unresolved.decision_action not in {"ai_third_review", "double_ai_review"}
+
+
+def test_blank_m1_low_single_review_technical_failure_does_not_escalate() -> None:
+    decision = _decision(
+        original_state="blank",
+        materiality="M1",
+        action="ai_review",
+        review_policy="blank_low_single",
+    )
+    result = resolve_structured_ai_results(
+        (decision,),
+        (_task("AI-1"),),
+        (),
+        ITEM_NAMES,
+        ITEM_DIRECTIONS,
+        failed_task_ids={"AI-1"},
+    )[0]
+    assert result.decision_action == "human_decision"
+    assert result.resolved is False
+
+
+def test_double_review_without_any_valid_vote_does_not_add_third_review() -> None:
+    decision = _decision(
+        original_state="blank",
+        materiality="M2",
+        action="double_ai_review",
+        review_policy="blank_low_majority",
+    )
+    unresolved = resolve_structured_ai_results(
+        (decision,),
+        (_task("AI-A"), _task("AI-B")),
+        (
+            _result("AI-A", conflict=True),
+            _result("AI-B", direction_status="incompatible"),
+        ),
+        ITEM_NAMES,
+        ITEM_DIRECTIONS,
+    )[0]
+
+    assert unresolved.decision_action == "human_decision"
+    assert unresolved.resolved is False
+
+
+def test_double_review_with_only_one_valid_vote_can_still_request_third_review() -> None:
+    decision = _decision(
+        original_state="blank",
+        materiality="M2",
+        action="double_ai_review",
+        review_policy="blank_low_majority",
+    )
+    unresolved = resolve_structured_ai_results(
+        (decision,),
+        (_task("AI-A"), _task("AI-B")),
+        (
+            _result("AI-A", candidate="CFO-01"),
+            _result("AI-B", direction_status="incompatible"),
+        ),
+        ITEM_NAMES,
+        ITEM_DIRECTIONS,
+    )[0]
+
+    assert unresolved.decision_action == "ai_third_review"
+    assert unresolved.resolved is False
+
+
+def test_uplifted_blank_m2_first_a_review_fills_on_threshold_else_waits_for_blind_b() -> None:
+    decision = _decision(
+        original_state="blank",
+        materiality="M2",
+        action="ai_review",
+        review_policy="blank_70_first_a",
+    )
+    filled = resolve_structured_ai_results(
+        (decision,),
+        (_task("AI-A"),),
+        (_result("AI-A"),),
+        ITEM_NAMES,
+        ITEM_DIRECTIONS,
+    )[0]
+    missed_low = resolve_structured_ai_results(
+        (decision,),
+        (_task("AI-A"),),
+        (_result("AI-A", summary_quality=EvidenceQuality.MEDIUM, account_quality=EvidenceQuality.WEAK),),
+        ITEM_NAMES,
+        ITEM_DIRECTIONS,
+    )[0]
+    missed_direction = resolve_structured_ai_results(
+        (decision,),
+        (_task("AI-A"),),
+        (_result("AI-A", direction_status="incompatible"),),
+        ITEM_NAMES,
+        ITEM_DIRECTIONS,
+    )[0]
+
+    assert filled.resolved is True
+    assert filled.decision_action == "automatic_fill"
+    assert filled.evidence_score == 70
+    for missed in (missed_low, missed_direction):
+        assert missed.resolved is False
+        assert missed.decision_action == "double_ai_review"
+        assert missed.ai_review_policy == "blank_low_majority"
+
+
 def test_resolved_source_conflict_recompares_the_original_item() -> None:
     decision = _decision(
         original_state="pending_comparison",

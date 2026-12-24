@@ -408,6 +408,8 @@ def route_decision(
     business_conflict: bool = False,
     individual_tax_fact_missing: bool = False,
     direction_status: str = "compatible",
+    unique_candidate: bool = True,
+    pre_independence_score: int | None = None,
     automatic_change_threshold: int = DEFAULT_AUTOMATIC_CHANGE_SCORE,
     summary_quality: int = 0,
     account_path_quality: int = 0,
@@ -477,7 +479,38 @@ def route_decision(
         raise ValueError(f"不允许的现金方向状态：{direction_status}")
     if score is None:
         raise ValueError("无可用证据分数时必须给出来源冲突或其他强制检查")
-    return route_normal_decision(
+    if not has_valid_original:
+        if direction_status == "incompatible" and materiality in {
+            MaterialityLevel.M0,
+            MaterialityLevel.M1,
+        }:
+            original_auto_scores = _RULE_REGISTRY.evidence_policy["blank_routing"][
+                "m0_direction_original_auto_scores"
+            ]
+            if materiality is MaterialityLevel.M0 and score in original_auto_scores:
+                return _route_from_cell(
+                    _RULE_REGISTRY.forced_route_cell(
+                        "direction_incompatible_low_system", "blank", "M0"
+                    ),
+                    forced_check="direction_incompatible",
+                )
+            return _route_from_cell(
+                _RULE_REGISTRY.forced_route_cell(
+                    "direction_incompatible", "blank", materiality.value
+                ),
+                forced_check="direction_incompatible",
+            )
+        if not unique_candidate and materiality in {
+            MaterialityLevel.M0,
+            MaterialityLevel.M1,
+        }:
+            return _route_from_cell(
+                _RULE_REGISTRY.forced_route_cell(
+                    "blank_non_unique", "blank", materiality.value
+                ),
+                forced_check="blank_non_unique",
+            )
+    route = route_normal_decision(
         score,
         original_state,
         materiality,
@@ -485,3 +518,49 @@ def route_decision(
         summary_quality=summary_quality,
         account_path_quality=account_path_quality,
     )
+    if pre_independence_score in _ALLOWED_SCORES:
+        baseline_route = route_normal_decision(
+            pre_independence_score,
+            original_state,
+            materiality,
+            automatic_change_threshold,
+            summary_quality=summary_quality,
+            account_path_quality=account_path_quality,
+        )
+        ai_pending = _RULE_REGISTRY.action_group("ai_pending")
+        automatic = _RULE_REGISTRY.action_group("automatic")
+        if has_valid_original:
+            if (
+                baseline_route.action.value in automatic
+                and baseline_route.action is not DecisionAction.AUTOMATIC_CHANGE
+                and (
+                    route.action is DecisionAction.AUTOMATIC_CHANGE
+                    or route.action.value in ai_pending
+                )
+            ) or (
+                baseline_route.action is DecisionAction.AI_REVIEW
+                and route.action in {
+                    DecisionAction.DOUBLE_AI_REVIEW,
+                    DecisionAction.AI_DOUBLE_FOLLOWUP_REVIEW,
+                }
+            ):
+                return baseline_route
+        elif baseline_route.action is DecisionAction.HUMAN_DECISION and route.action.value in ai_pending:
+            return baseline_route
+        elif (
+            baseline_route.action is DecisionAction.DOUBLE_AI_REVIEW
+            and baseline_route.review_policy == "blank_low_majority"
+            and route.action is DecisionAction.AI_REVIEW
+            and route.review_policy
+            in _RULE_REGISTRY.evidence_policy["blank_routing"]["m2_uplift_first_a_policies"]
+        ):
+            first_a_policy = _RULE_REGISTRY.evidence_policy["blank_routing"][
+                "m2_uplift_first_a_policies"
+            ][route.review_policy]
+            return DecisionRoute(
+                DecisionAction.AI_REVIEW,
+                route.allowed_operations,
+                review_policy=first_a_policy,
+                rule_id=route.rule_id,
+            )
+    return route
