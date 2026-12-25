@@ -383,3 +383,150 @@ def test_短状态提示下一步且full保持原结构(tmp_path: Path, capsys) 
     assert "ai_batch_error" in short or short["next_step"]
     assert cli_main(["status", "--run-dir", str(tmp_path), "--full"]) == 0
     assert json.loads(capsys.readouterr().out)["run_id"] == "R-SHORT"
+
+
+def test_128K仅放行首包其余延后且短状态区分总待办与当前包(tmp_path: Path) -> None:
+    from dataclasses import asdict
+
+    run_dir = tmp_path / "r128"
+    (run_dir / "计算留痕数据").mkdir(parents=True)
+    tasks = [
+        p.AITask(
+            task_id=f"AI-{i:03d}",
+            component_id=f"C-{i:03d}",
+            context="普通分类任务",
+            original_item="原项目",
+            system_item_id="CFO-01",
+            rule_evidence="",
+            candidate_item_ids=("CFO-01",),
+        )
+        for i in range(30)
+    ]
+    state: dict = {"run_id": "RUN-128", "context_mode": "128K", "stage": "waiting_ai"}
+    files1 = p._write_active_ai_batches(
+        run_dir, state, tasks, reason="测试", stem="AI复核请求", initial=True,
+    )
+    manifest = state["ai_batch_manifest"]
+    assert len(files1) == 1
+    assert len(manifest["task_ids"]) == 25
+    assert len(manifest["deferred_task_ids"]) == 5
+    assert set(manifest["task_ids"]).isdisjoint(manifest["deferred_task_ids"])
+    assert len(manifest["batches"]) == 1 and manifest["signature"]
+
+    files2 = p._write_active_ai_batches(
+        run_dir, state, tasks, reason="测试", stem="AI复核请求",
+    )
+    assert files2 == files1
+    assert state["ai_batch_manifest"]["generation"] == 1
+
+    state["ai_tasks"] = [asdict(t) for t in tasks]
+    short = p.build_short_progress(state)
+    assert short["ai_todo_count"] == 30
+    assert short["ai_active_todo_count"] == 25
+    assert set(short["pending_task_ids"]) == set(manifest["task_ids"])
+    assert not set(short["pending_task_ids"]) & set(manifest["deferred_task_ids"])
+
+    state_1m: dict = {"run_id": "RUN-1M", "context_mode": "1M"}
+    p._write_active_ai_batches(
+        run_dir, state_1m, tasks, reason="1M", initial=True,
+    )
+    assert len(state_1m["ai_batch_manifest"]["task_ids"]) == 30
+    assert not state_1m["ai_batch_manifest"]["deferred_task_ids"]
+
+
+def test_128K技术重复错误不耗机会且回执用总待办并保留三次出口(tmp_path: Path) -> None:
+    from tests.fixture_factory import write_ai_batch_case
+    from tests.互盲合成辅助 import packet_for
+
+    root = tmp_path / "case128"
+    root.mkdir()
+    source = write_ai_batch_case(root, 2)
+    pre = run_preflight(
+        [source], ("1000000", "50000", "10000"), root / "out", context_mode="128K",
+    )
+    confirm_cash_scope(pre.run_dir, pre.recommended_cash_decisions)
+    mark_dictionary_complete(pre.run_dir)
+    run_classification(pre.run_dir)
+    run_dir = pre.run_dir
+    run_id = p._load_state(run_dir)["run_id"]
+    backup = tmp_path / "backup128"
+    initialize(run_dir, "128K", "m", backup, run_id=run_id)
+
+    state0 = p._load_state(run_dir)
+    task_a1 = next(
+        t for t in state0["ai_tasks"]
+        if t["task_id"] in set(state0["ai_batch_manifest"]["task_ids"])
+        and "；独立复核A：" in t["context"]
+    )
+    packet0 = packet_for(run_dir, task_a1["task_id"])
+    start_dispatch(run_dir, task_a1["task_id"], packet0, "W-init", backup, run_id=run_id)
+    row1 = {**_structured_ai_payload(task_a1), "run_id": run_id}
+    path1 = _write_result(tmp_path / "首次A.jsonl", [row1])
+    imported = run_with_proof(run_dir, path1, [row1], work_dir=tmp_path, run_kw={"run_id": run_id})
+    assert row1["task_id"] in {
+        v["task_id"] for v in p._load_state(run_dir)["structured_ai_validation"]["valid_results"]
+    }, imported.errors
+
+    s1 = p._load_state(run_dir)
+    recover_dispatch(run_dir, task_a1["task_id"], "切换当前包", backup, run_id=run_id)
+    valid_now = {v["task_id"] for v in s1["structured_ai_validation"]["valid_results"]}
+    active_ids1 = list(s1["ai_batch_manifest"]["task_ids"])
+    task_b = next(t for t in s1["ai_tasks"] if t["task_id"] in active_ids1 and t["task_id"] not in valid_now)
+    tb_id = task_b["task_id"]
+    packet1 = packet_for(run_dir, tb_id)
+    start_dispatch(run_dir, tb_id, packet1, "W-now", backup, run_id=run_id)
+
+    total_tasks = len(s1["ai_tasks"])
+    expected_todo = total_tasks - 1
+    assert expected_todo < total_tasks
+
+    empty_path = _write_result(tmp_path / "空.jsonl", [])
+    res_empty = import_ai_results(run_dir, empty_path)
+    assert res_empty.missing_count == expected_todo
+
+    bad_json = tmp_path / "坏格式.jsonl"
+    bad_json.write_text("{坏JSON\n[1,2]\n", encoding="utf-8")
+    import_ai_results(run_dir, bad_json)
+
+    wrong_batch_row = {
+        **{k: v for k, v in _structured_ai_payload(task_b).items()},
+        "run_id": run_id,
+        "batch_id": "过期批次-X",
+    }
+    import_ai_results(run_dir, _write_result(tmp_path / "错批行.jsonl", [wrong_batch_row]))
+    res_reject = import_ai_results(run_dir, empty_path, batch_id="不存在的批次编号")
+    assert res_reject.status != "AI 已完成"
+    assert res_reject.missing_count == expected_todo
+    assert p._load_state(run_dir)["ai_task_attempts"] == {}
+
+    row_b = {
+        **_structured_ai_payload(task_b),
+        "run_id": run_id,
+        "batch_id": s1["ai_batch_manifest"]["task_batch_ids"][tb_id],
+    }
+    dup_path = _write_result(tmp_path / "重复行.jsonl", [row_b, dict(row_b)])
+    import_ai_results(run_dir, dup_path)
+    after_dup = p._load_state(run_dir)
+    assert tb_id not in {v["task_id"] for v in after_dup["structured_ai_validation"]["valid_results"]}
+    assert after_dup["ai_task_attempts"] == {}
+
+    gen_before = after_dup["ai_batch_manifest"]["generation"]
+    files_before = tuple(after_dup["ai_batch_manifest"]["active_files"])
+    bad1 = _write_result(tmp_path / "无效1.jsonl", [{"task_id": tb_id}])
+    import_ai_results(run_dir, bad1)
+    assert p._load_state(run_dir)["ai_task_attempts"].get(tb_id) == 1
+    import_ai_results(run_dir, bad1)
+    after_same = p._load_state(run_dir)
+    assert after_same["ai_task_attempts"][tb_id] == 1
+    assert after_same["ai_batch_manifest"]["generation"] == gen_before
+    assert tuple(after_same["ai_batch_manifest"]["active_files"]) == files_before
+
+    for idx in (2, 3):
+        changed = _write_result(
+            tmp_path / f"无效{idx}.jsonl", [{"task_id": tb_id, "reason": f"第{idx}种错误内容"}],
+        )
+        res_last = import_ai_results(run_dir, changed)
+    after3 = p._load_state(run_dir)
+    assert after3["ai_task_attempts"][tb_id] == 3
+    assert tb_id in after3["ai_terminal_failure_ids"]
+    assert res_last.missing_count == expected_todo - 1

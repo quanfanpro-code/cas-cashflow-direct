@@ -701,3 +701,99 @@ def test_company_note_is_not_exposed_as_ordinary_ai_business_evidence() -> None:
     assert "NOTE-01" not in review.build_ai_task(
         other_parent, replace(decision, component_id="CMP-OTHER"), (note,)
     ).context
+
+
+def test_disjoint_candidates_allow_business_conflict_reporting_and_diagnosis() -> None:
+    review = _review()
+    payload = _payload()
+    payload["summary"] = {**payload["summary"], "conflict": False}
+    payload["account_path"] = {
+        **payload["account_path"],
+        "candidate_item_id": "CFO-03",
+        "conflict": False,
+    }
+    payload["sources_independent"] = False
+    payload["business_conflict"] = True
+
+    validation = review.validate_structured_ai_results(
+        (_task(),), (payload,), {"CFO-01", "CFO-03"}
+    )
+
+    assert validation.status == "AI 已完成"
+    assert validation.invalid_ids == ()
+    assert len(validation.valid_results) == 1
+    issues = review.explain_structured_ai_failure(
+        _task(), payload, {"CFO-01", "CFO-03"}
+    )
+    assert not any(issue["field"] == "business_conflict" for issue in issues)
+
+    # 业务冲突如实报告后仍不是有效票。
+    decision = ClassificationDecision(
+        component_id="CMP-1",
+        system_item_id="CFO-01",
+        system_item_name="销售商品、提供劳务收到的现金",
+        normal_direction="inflow",
+        matched_rule_id="TEST",
+        reason="原空白低额",
+        evidence_level="weak",
+        original_item_state="blank",
+        decision_action="ai_review",
+        materiality_level="M1",
+        ai_review_policy="blank_low_single",
+        candidate_item_ids=("CFO-01", "CFO-03"),
+    )
+    resolved = review.resolve_structured_ai_results(
+        (decision,), (_task(),), validation.valid_results,
+        {"CFO-01": "销售商品、提供劳务收到的现金", "CFO-03": "收到其他与经营活动有关的现金"},
+        {"CFO-01": "inflow", "CFO-03": "inflow"},
+    )[0]
+    assert resolved.decision_action != "automatic_fill"
+
+    # 未标记任何冲突时，校验拒绝且诊断指出 business_conflict。
+    bad = {**payload, "business_conflict": False}
+    rejected = review.validate_structured_ai_results(
+        (_task(),), (bad,), {"CFO-01", "CFO-03"}
+    )
+    assert rejected.invalid_ids == ("AI-1",)
+    bad_issues = review.explain_structured_ai_failure(
+        _task(), bad, {"CFO-01", "CFO-03"}
+    )
+    assert any(issue["field"] == "business_conflict" for issue in bad_issues)
+
+
+def test_prior_result_difference_allows_empty_for_first_and_blind_rounds() -> None:
+    review = _review()
+    single = {**_payload(), "prior_result_difference": ""}
+    first = review.validate_structured_ai_results(
+        (_task(),), (single,), {"CFO-01", "CFO-03"}
+    )
+    assert first.status == "AI 已完成", first.invalid_ids
+
+    tasks = tuple(
+        replace(
+            _task(),
+            task_id=f"AI-{slot}",
+            context=_task().context + f"；独立复核{slot}：不得查看另一复核结果",
+        )
+        for slot in ("A", "B")
+    )
+    blind_payloads = tuple(
+        {
+            **_payload(),
+            "task_id": task.task_id,
+            "review_round": slot,
+            "reviewer_id": f"reviewer-{slot}",
+            "prior_result_difference": "",
+        }
+        for task, slot in zip(tasks, ("A", "B"))
+    )
+    blind = review.validate_structured_ai_results(
+        tasks, blind_payloads, {"CFO-01", "CFO-03"}
+    )
+    assert blind.status == "AI 已完成", blind.invalid_ids
+
+    # 字段本身仍必填且必须为字符串。
+    non_string = {**_payload(), "prior_result_difference": None}
+    assert review.validate_structured_ai_results(
+        (_task(),), (non_string,), {"CFO-01", "CFO-03"}
+    ).invalid_ids == ("AI-1",)

@@ -616,3 +616,339 @@ def test_默认短状态列出仍待办编号且科目摘要结构补交过滤�
     assert main(["status", "--run-dir", str(tmp_path)]) == 0
     short = json.loads(capsys.readouterr().out)
     assert short.get("pending_task_ids") == ["S-2"]
+
+
+def _write_semantic_case_workbook(path: Path) -> Path:
+    from openpyxl import Workbook
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "序时账"
+    sheet.append(["日期", "凭证号", "摘要", "科目编码", "科目", "借方", "贷方", "现流项目"])
+    sheet.append(["2026-01-01", "记-1", "支付设备款", "1002", "银行存款", None, 1000, "购建固定资产支付的现金"])
+    sheet.append(["2026-01-01", "记-1", "支付设备款", "2202", "应付账款_全新明细段XYZ", 1000, None, "购建固定资产支付的现金"])
+    sheet.append(["2026-01-02", "记-2", "支付服务费", "1002", "银行存款", None, 2000, "支付其他与经营活动有关的现金"])
+    sheet.append(["2026-01-02", "记-2", "支付尾款", "2202", "应付账款_神秘尾款段QWERT", 2000, None, "支付其他与经营活动有关的现金"])
+    balances = workbook.create_sheet("现金余额资料")
+    balances.append(["项目", "金额"])
+    balances.append(["期初现金及现金等价物余额", 0])
+    balances.append(["期末现金及现金等价物余额", -3000])
+    balances.append(["汇率变动对现金及现金等价物的影响", 0])
+    workbook.save(path)
+    workbook.close()
+    return path
+
+
+def test_128K科目语义导入需真实调度原包与读写证明且混入按行隔离(tmp_path: Path) -> None:
+    from unittest import mock
+
+    from cashflow_direct.cli import main as cli_main
+    from scripts.串行上下文调度 import initialize, recover_dispatch, start_dispatch
+    from tests.互盲合成辅助 import append_session_steps
+
+    source = _write_semantic_case_workbook(tmp_path / "科目.xlsx")
+    pre = run_preflight([source], ("1000000", "750000", "50000"), tmp_path / "out", context_mode="128K")
+    confirm_cash_scope(pre.run_dir, pre.recommended_cash_decisions)
+    scan_accounts(pre.run_dir)
+    run_dir = pre.run_dir
+    state = p._load_state(run_dir)
+    run_id = str(state["run_id"])
+    tasks = state["account_dictionary"]["tasks"]
+    t0, t1 = tasks[0], tasks[1]
+    trace = run_dir / "计算留痕数据"
+    packet = trace / "科目语义待判断_第01批.jsonl"
+    row0 = {"task_id": t0["task_id"], "account": t0["account"], "node_concepts": [], "relations": []}
+    res_path = tmp_path / "科目结果.jsonl"
+    _write_jsonl(res_path, [_json_line(row0)])
+
+    with pytest.raises(RuntimeError, match="调度|初始化"):
+        import_dictionary_results(run_dir, res_path)
+
+    backup = tmp_path / "b-dict"
+    initialize(run_dir, "128K", "m", backup, run_id=run_id)
+    with pytest.raises(RuntimeError, match="活动调度|开始"):
+        import_dictionary_results(run_dir, res_path)
+
+    outside = tmp_path / "科目语义待判断_第01批.jsonl"
+    outside.write_bytes(packet.read_bytes())
+    try:
+        start_dispatch(run_dir, t0["task_id"], outside, "W-out", backup)
+    except RuntimeError:
+        pass
+    else:
+        with pytest.raises(RuntimeError, match="任务包|原件|路径"):
+            import_dictionary_results(run_dir, res_path, session_id="S-OUT")
+        recover_dispatch(run_dir, t0["task_id"], "恢复异目录包", backup)
+
+    start_dispatch(run_dir, t0["task_id"], packet, "W-real", backup)
+    host_root = tmp_path / "host_dict"
+    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
+        no_proof = import_dictionary_results(run_dir, res_path)
+        assert no_proof["status"] == "AI 未完成"
+        assert t0["task_id"] in no_proof["missing_ids"]
+        assert no_proof["errors"]
+
+        fake_log_import = import_dictionary_results(run_dir, res_path, session_id="S-DICT-EMPTY")
+        assert fake_log_import["status"] == "AI 未完成"
+        assert t0["task_id"] in fake_log_import["missing_ids"]
+
+        res_mix = tmp_path / "科目混合.jsonl"
+        row1 = {"task_id": t1["task_id"], "account": t1["account"], "node_concepts": [], "relations": []}
+        _write_jsonl(res_mix, [_json_line(row0), _json_line(row1), _json_line({"task_id": "OUTSIDE-X", "account": "无"})])
+        append_session_steps(host_root, "S-DICT-OK", [
+            ("Read", {"file_path": str(packet)}),
+            ("Write", {"file_path": str(res_mix), "content": res_mix.read_text(encoding="utf-8-sig")}),
+        ])
+        mix_out = import_dictionary_results(run_dir, res_mix, session_id="S-DICT-OK")
+        assert t0["task_id"] not in mix_out["missing_ids"]
+        assert t1["task_id"] not in mix_out["missing_ids"]
+        assert mix_out["status"] == "科目语义已导入"
+        assert any(e.get("task_id") == "OUTSIDE-X" for e in mix_out["errors"])
+
+    # 已完成后的重复导入不要求重新建立活动调度，也不破坏已接受结果
+    done = import_dictionary_results(run_dir, res_path)
+    assert done["status"] == "科目语义已导入"
+    assert cli_main(["status", "--run-dir", str(run_dir)]) == 0
+
+
+def test_128K摘要导入单会话多条不误判且全填不足有提醒不改结果(tmp_path: Path, capsys) -> None:
+    from unittest import mock
+
+    from openpyxl import Workbook
+    from scripts.串行上下文调度 import initialize, start_dispatch
+    from tests.互盲合成辅助 import append_session_steps
+
+    source = tmp_path / "摘要.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["日期", "凭证号", "摘要", "科目编码", "科目", "借方", "贷方", "现流项目"])
+    pairs = [
+        ("代甲方向乙方转处理尾款", "其他应收款_甲"),
+        ("支付鉴定试验费", "管理费用_鉴定费"),
+        ("收一笔说不清的往来款", "其他应收款_神秘"),
+        ("付一笔性质待定的杂项", "其他应付款_待定"),
+        ("某笔暂收待查款项", "其他应付款_待查"),
+        ("某笔代垫不明费用", "其他应收款_待核"),
+    ]
+    for index, (summary, counterpart) in enumerate(pairs, 1):
+        ws.append(["2026-01-01", f"记-{index}", summary, "1002", "银行存款", None, 1000, "收到其他与经营活动有关的现金"])
+        ws.append(["2026-01-01", f"记-{index}", summary, "2202", counterpart, 1000, None, "收到其他与经营活动有关的现金"])
+    balances = wb.create_sheet("现金余额资料")
+    balances.append(["项目", "金额"])
+    balances.append(["期初现金及现金等价物余额", 0])
+    balances.append(["期末现金及现金等价物余额", -2000])
+    balances.append(["汇率变动对现金及现金等价物的影响", 0])
+    wb.save(source)
+    wb.close()
+
+    pre = run_preflight([source], ("1000000", "750000", "50000"), tmp_path / "out_s", context_mode="128K")
+    confirm_cash_scope(pre.run_dir, pre.recommended_cash_decisions)
+    mark_dictionary_complete(pre.run_dir)
+    run_classification(pre.run_dir)
+    run_dir = pre.run_dir
+    state = p._load_state(run_dir)
+    run_id = str(state["run_id"])
+    tasks = state["summary_semantics"]["tasks"]
+    assert len(tasks) >= 3
+    trace = run_dir / "计算留痕数据"
+    packet = trace / "摘要语义待判断_第01批.jsonl"
+    backup = tmp_path / "b-sum"
+    initialize(run_dir, "128K", "m", backup, run_id=run_id)
+
+    with pytest.raises(RuntimeError, match="活动调度|开始"):
+        import_summary_results(run_dir, tmp_path / "不存在结果.jsonl")
+
+    start_dispatch(run_dir, tasks[0]["task_id"], packet, "W-s", backup)
+    two_rows = [
+        {"task_id": t["task_id"], "summary": t["summary"], "outcome": "source_insufficient", "spans": []}
+        for t in tasks[:2]
+    ]
+    two_path = tmp_path / "摘要两条不足.jsonl"
+    _write_jsonl(two_path, [_json_line(r) for r in two_rows])
+    host_root = tmp_path / "host_sum"
+    append_session_steps(host_root, "S-SUM-ONE", [
+        ("Read", {"file_path": str(packet)}),
+        ("Write", {"file_path": str(two_path), "content": two_path.read_text(encoding="utf-8-sig")}),
+    ])
+    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
+        imported_two = import_summary_results(run_dir, two_path, session_id="S-SUM-ONE")
+    assert imported_two["status"] == "AI 未完成", imported_two
+    assert imported_two["missing_ids"] == [tasks[2]["task_id"]]
+
+    # 同包部分导入后继续交剩余项不被整包编号误拒，且 --execution-windows 路径可用
+    from cashflow_direct.cli import build_parser
+
+    parsed_win = build_parser().parse_args([
+        "import-summary", "--run-dir", str(run_dir), "--result-path", str(tmp_path / "x.jsonl"),
+        "--execution-windows", json.dumps([{"window_id": "W-EW", "session_id": "S-SUM-EW", "task_ids": [tasks[2]["task_id"]]}]),
+    ])
+    assert parsed_win.execution_windows and parsed_win.session_id is None
+
+    third_row = {"task_id": tasks[2]["task_id"], "summary": tasks[2]["summary"], "outcome": "source_insufficient", "spans": []}
+    third_path = tmp_path / "摘要第三条.jsonl"
+    _write_jsonl(third_path, [_json_line(third_row)])
+    append_session_steps(host_root, "S-SUM-EW", [
+        ("Read", {"file_path": str(packet)}),
+        ("Write", {"file_path": str(third_path), "content": third_path.read_text(encoding="utf-8-sig")}),
+    ])
+    ew_windows = [{"window_id": "W-EW", "session_id": "S-SUM-EW", "project_name": "合成互盲项目", "task_ids": [tasks[2]["task_id"]]}]
+    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
+        imported_third = import_summary_results(run_dir, third_path, execution_windows=ew_windows)
+    assert imported_third["status"] == "摘要语义已导入", imported_third
+    assert imported_third["missing_ids"] == []
+
+    pre2 = run_preflight([source], ("1000000", "750000", "50000"), tmp_path / "out_s2", context_mode="128K")
+    confirm_cash_scope(pre2.run_dir, pre2.recommended_cash_decisions)
+    mark_dictionary_complete(pre2.run_dir)
+    run_classification(pre2.run_dir)
+    run2 = pre2.run_dir
+    st2 = p._load_state(run2)
+    run_id2 = str(st2["run_id"])
+    tasks2 = st2["summary_semantics"]["tasks"]
+    packet2 = run2 / "计算留痕数据" / "摘要语义待判断_第01批.jsonl"
+    backup2 = tmp_path / "b-sum2"
+    initialize(run2, "128K", "m", backup2, run_id=run_id2)
+    start_dispatch(run2, tasks2[0]["task_id"], packet2, "W-s2", backup2)
+    all_ins = [
+        {"task_id": t["task_id"], "summary": t["summary"], "outcome": "source_insufficient", "spans": []}
+        for t in tasks2
+    ]
+    all_path = tmp_path / "摘要全部不足.jsonl"
+    _write_jsonl(all_path, [_json_line(r) for r in all_ins])
+    append_session_steps(host_root, "S-SUM-ALL", [
+        ("Read", {"file_path": str(packet2)}),
+        ("Write", {"file_path": str(all_path), "content": all_path.read_text(encoding="utf-8-sig")}),
+    ])
+    from cashflow_direct.cli import main as cli_main
+
+    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
+        exit_code = cli_main([
+            "import-summary", "--run-dir", str(run2), "--result-path", str(all_path), "--session-id", "S-SUM-ALL",
+        ])
+    assert exit_code == 0
+    imported_all = json.loads(capsys.readouterr().out)
+    assert imported_all["status"] == "摘要语义已导入"
+    assert imported_all["missing_ids"] == []
+    assert imported_all.get("reminders") and "不足" in imported_all["reminders"][0]
+    stored_statuses = {
+        r["status"] for r in p._load_state(run2)["summary_semantics"]["results"]
+        if r["summary"] in {t["summary"] for t in tasks2}
+    }
+    assert stored_statuses == {"agent_insufficient"}
+
+
+def test_语义批量敷衍提醒不改动正常结果且识别模板同答() -> None:
+    reminders_tpl = p._semantic_batch_reminders([
+        {"summary": f"摘要{i}", "outcome": "resolved", "slot_key": (("direction", "other"),)}
+        for i in range(3)
+    ])
+    assert reminders_tpl and any("模板" in r or "相同" in r for r in reminders_tpl)
+
+    reminders_ok = p._semantic_batch_reminders([
+        {"summary": f"摘要{i}", "outcome": "resolved", "slot_key": ((f"slot{i}", f"val{i}"),)}
+        for i in range(3)
+    ])
+    assert reminders_ok == []
+
+
+def test_128K语义批次指纹拦截错文件名与改动原文且兼容多包(monkeypatch, tmp_path: Path) -> None:
+    import hashlib
+
+    run_dir = tmp_path / "run"
+    trace = run_dir / "计算留痕数据"
+    trace.mkdir(parents=True)
+    tasks = [{"task_id": f"T-{i:02d}", "摘要": f"原文{i}"} for i in range(30)]
+    digests = p._write_summary_batches(run_dir, tasks)
+    assert len(digests) == 2
+    trace_p = trace / "摘要语义待判断_第01批.jsonl"
+    packet2 = trace / "摘要语义待判断_第02批.jsonl"
+    all_ids = {t["task_id"] for t in tasks}
+    active: dict = {}
+
+    def _fake_sched(_rd, _st):
+        return {"active_dispatch": dict(active)}
+
+    monkeypatch.setattr(p, "_load_128k_business_scheduler", _fake_sched)
+    state = {"summary_semantics": {"batch_sha256": digests}}
+
+    def _check(packet: Path):
+        active.clear()
+        active.update({
+            "packet_path": str(packet),
+            "packet_sha256": hashlib.sha256(packet.read_bytes()).hexdigest(),
+            "task_id": "",
+        })
+        return p._load_128k_semantic_packet(
+            run_dir, state, packet_prefix="摘要语义待判断_",
+            expected_ids=all_ids, unfinished_ids=all_ids,
+            expected_batch_sha256=state["summary_semantics"].get("batch_sha256"),
+        )
+
+    _, ids1 = _check(trace_p)
+    assert len(ids1) == 25
+
+    # 伪造第99批：编号属于原始任务，且调度记录哈希同步造假，仍须被原派发指纹拦截
+    fake99 = trace / "摘要语义待判断_第99批.jsonl"
+    fake99.write_bytes(trace_p.read_bytes())
+    with pytest.raises(RuntimeError, match="批次|指纹|派发"):
+        _check(fake99)
+
+    # 原文件名但内容删改（删一行后调度哈希也同步更新），仍须被原内容哈希拦截
+    orig2 = packet2.read_bytes()
+    lines2 = orig2.decode("utf-8-sig").splitlines()
+    packet2.write_text("\n".join(lines2[:-1]) + "\n", encoding="utf-8-sig")
+    with pytest.raises(RuntimeError, match="批次|指纹|原|改动"):
+        _check(packet2)
+    packet2.write_bytes(orig2)
+
+    # 第二包正常调度原件仍可核验，且不重新按剩余项分包
+    _, ids2 = _check(packet2)
+    assert ids2 == {t["task_id"] for t in tasks[25:]}
+
+    # 老运行无指纹时保持原行为（只核对调度时哈希与编号子集）
+    state["summary_semantics"].pop("batch_sha256")
+    _, legacy_ids = _check(fake99)
+    assert legacy_ids == ids1
+
+
+def test_结构待办无原始留痕不丢弃且原始关键字段防调换(tmp_path: Path) -> None:
+    req = {
+        "voucher_key": "V-1",
+        "materiality_level": "M1",
+        "candidate_entry_id_combinations": [["E-1", "E-2"]],
+        "source_entries": [{"entry_id": "E-1"}, {"entry_id": "E-2"}],
+    }
+    state = {"component_structure_requests": [dict(req)]}
+    audit = p._structure_request_audit(tmp_path, state)
+    assert not audit["tampered"], audit
+    reconciled = p._reconcile_structure_requests(tmp_path, state)
+    assert [r["voucher_key"] for r in reconciled] == ["V-1"]
+
+    trace = tmp_path / "计算留痕数据"
+    trace.mkdir()
+    (trace / "业务组成Agent分析请求.jsonl").write_text(
+        json.dumps(req, ensure_ascii=False) + "\n", encoding="utf-8-sig"
+    )
+    # 伪造空映射清空待办仍判异常，不能算已确认
+    cleared = p._structure_request_audit(tmp_path, {"component_structure_requests": []})
+    assert cleared["tampered"] and cleared["missing"] == ["V-1"]
+    # 非空但调换 source_entries / materiality_level 也判异常
+    swapped = {**req, "source_entries": [{"entry_id": "E-9"}], "materiality_level": "M3"}
+    sw_audit = p._structure_request_audit(tmp_path, {"component_structure_requests": [swapped]})
+    assert sw_audit["tampered"] and sw_audit["incomplete"] == ["V-1"]
+    # 空确认、空白确认或缺少业务组的伪造Agent确认都不能放行结构待办
+    for fake in ({}, [], "   ", {"noncash_groups": []}, {"business_groups": []}):
+        s0 = {
+            "component_structure_plans": [{"voucher_key": "test", "unresolved_entry_ids": ["E1"]}],
+            "component_structure_requests": [],
+            "component_structure_agent_plans": {"test": fake},
+        }
+        with pytest.raises(RuntimeError):
+            p._assert_agent_gates_closed(s0)
+    # 正常方案与真实Agent业务组确认仍视为已确认
+    ok = p._confirmed_structure_vouchers({
+        "component_structure_plan_selections": {"V1": "P1"},
+        "component_structure_selections": {"V2": ["E1", "E2"]},
+        "component_structure_agent_plans": {"V3": {"business_groups": [{"main_entry_ids": ["E3"]}], "noncash_groups": []}},
+    })
+    assert ok == {"V1", "V2", "V3"}

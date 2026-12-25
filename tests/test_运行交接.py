@@ -133,10 +133,18 @@ def test_128k_import_needs_active_dispatch_and_current_packet(tmp_path: Path) ->
 
     stale = run_dir / "计算留痕数据" / "AI旧批次_第99批.jsonl"
     stale.write_text(packet.read_text(encoding="utf-8-sig"), encoding="utf-8-sig")
-    start_dispatch(run_dir, task_id, stale, "W-stale", backup)
-    with pytest.raises(RuntimeError, match="有效|任务包|活动调度"):
-        import_ai_results(run_dir, result_path)
-    recover_dispatch(run_dir, task_id, "恢复旧包测试", backup)
+    # 最终须在开始即拦；集成过渡阶段若放行旧包，导入也必须拦下
+    try:
+        start_dispatch(run_dir, task_id, stale, "W-stale", backup)
+    except RuntimeError as exc:
+        assert any(word in str(exc) for word in ("有效", "过期", "任务包", "批次")), str(exc)
+        assert sched_status(run_dir)["active_dispatch"] is None
+        with pytest.raises(RuntimeError, match="活动调度|有效|任务包"):
+            import_ai_results(run_dir, result_path)
+    else:
+        with pytest.raises(RuntimeError, match="有效|任务包|活动调度"):
+            import_ai_results(run_dir, result_path)
+        recover_dispatch(run_dir, task_id, "恢复旧包测试", backup)
 
     start_dispatch(run_dir, task_id, packet, "W-real", backup)
     record_ai_dispatch(run_dir, window_id="W-real", task_ids=[task_id], packet_path=str(packet), run_id=state["run_id"])
@@ -374,10 +382,18 @@ def test_128k导入核对解析路径原始哈希与任务包归属(tmp_path: Pa
     other_dir.mkdir()
     copied = other_dir / packet.name
     copied.write_bytes(packet.read_bytes())
-    start_dispatch(run_dir, task_id, copied, "W-copy", backup)
-    with pytest.raises(RuntimeError, match="活动调度|任务包|有效"):
-        import_ai_results(run_dir, result_path)
-    recover_dispatch(run_dir, task_id, "同名异目录测试恢复", backup)
+    # 最终须在开始即拦同名异目录；过渡阶段若放行，导入前也必须拒绝
+    try:
+        start_dispatch(run_dir, task_id, copied, "W-copy", backup)
+    except RuntimeError as exc:
+        assert any(word in str(exc) for word in ("原件", "目录", "路径", "任务包")), str(exc)
+        assert sched_status(run_dir)["active_dispatch"] is None
+        with pytest.raises(RuntimeError, match="活动调度|任务包|有效"):
+            import_ai_results(run_dir, result_path)
+    else:
+        with pytest.raises(RuntimeError, match="活动调度|任务包|有效"):
+            import_ai_results(run_dir, result_path)
+        recover_dispatch(run_dir, task_id, "同名异目录测试恢复", backup)
 
     original_bytes = packet.read_bytes()
     start_dispatch(run_dir, task_id, packet, "W-tamper", backup)
@@ -401,3 +417,172 @@ def test_128k导入核对解析路径原始哈希与任务包归属(tmp_path: Pa
     accepted_ids = {str(v["task_id"]) for v in after["structured_ai_validation"]["valid_results"]}
     assert other_id not in accepted_ids
     assert task_id in accepted_ids
+
+
+def test_short_status_mapping_cash_semantics_and_next_steps(tmp_path: Path, capsys) -> None:
+    from openpyxl import Workbook
+    from cashflow_direct import pipeline as p
+
+    source = tmp_path / "科目待确认.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["日期", "凭证号", "摘要", "科目", "借方", "贷方", "现流项目"])
+    ws.append(["2026-01-01", "记-1", "付款", "银行存款_一般户", None, 100, "支付其他经营现金"])
+    ws.append(["2026-01-01", "记-1", "付款", "客户自定义成本_检验费", 100, None, "支付其他经营现金"])
+    wb.save(source)
+    wb.close()
+
+    pre = run_preflight([source], (2_200_000, 1_100_000, 55_000), output_parent=tmp_path / "out")
+    run = pre.run_dir
+    assert cli_main(["status", "--run-dir", str(run)]) == 0
+    short = json.loads(capsys.readouterr().out)
+    assert short["stage"] == "waiting_account_mapping"
+    assert "confirm-account-mapping" in short["next_step"]
+    pending_items = short["account_mapping_pending"]
+    assert any(i["original_level1"] == "客户自定义成本" and i["basis"] for i in pending_items)
+    item = next(i for i in pending_items if i["original_level1"] == "客户自定义成本")
+    assert "suggestions" in item
+    assert "客户自定义成本" in short["next_step"]
+
+    assert cli_main(["confirm-account-mapping", "--run-dir", str(run), "--decisions", json.dumps({"客户自定义成本": "生产成本"}, ensure_ascii=False)]) == 0
+    capsys.readouterr()
+    mapped_state = _state(run)
+    mapped = next(i for i in mapped_state["account_mapping_records"] if i["original_level1"] == "客户自定义成本")
+    assert mapped["basis"].startswith("模型") and "用户" not in mapped["basis"]
+
+    # cash_scope 阶段：0 不是缺，只指出真正缺的期末和汇率
+    st = p._load_state(run)
+    st["cash_balances"] = {"opening_cent": 0, "closing_cent": None, "fx_cent": None}
+    p._save_state(run, st)
+    assert cli_main(["status", "--run-dir", str(run)]) == 0
+    short = json.loads(capsys.readouterr().out)
+    assert "期末" in short["next_step"] and "汇率" in short["next_step"]
+    assert "缺期初" not in short["next_step"]
+    assert "supplement-cash" in short["next_step"]
+
+    res = confirm_cash_scope(run, st["recommended_cash_decisions"])
+    assert "supplement-cash" in res.next_action and "期末" in res.next_action
+    assert "期初" not in res.next_action
+
+    res = p.supplement_cash_balances(run, "0", "100", "0", "测试来源")
+    assert "classify" in res.next_action or "分类" in res.next_action
+    assert "finalize" not in res.next_action and "最终工作簿" not in res.next_action
+
+    # 语义、结构、AI、可出表分别指向正确下一步，结构待办不被其它阶段掩盖
+    st = p._load_state(run)
+    st["stage"] = "waiting_dictionary"
+    st["account_dictionary"] = {"missing_ids": ["D-1"]}
+    p._save_state(run, st)
+    assert cli_main(["status", "--run-dir", str(run)]) == 0
+    assert "import-dictionary" in json.loads(capsys.readouterr().out)["next_step"]
+
+    st["stage"] = "waiting_summary_semantics"
+    st["summary_semantics"] = {"missing_ids": ["S-1"]}
+    p._save_state(run, st)
+    assert cli_main(["status", "--run-dir", str(run)]) == 0
+    assert "import-summary" in json.loads(capsys.readouterr().out)["next_step"]
+
+    st["stage"] = "waiting_ai"
+    st["component_structure_requests"] = [{"voucher_key": "V-STR", "reason": "待确认"}]
+    p._save_state(run, st)
+    assert cli_main(["status", "--run-dir", str(run)]) == 0
+    short = json.loads(capsys.readouterr().out)
+    assert short["structure_todo_count"] >= 1
+    assert "confirm-components" in short["next_step"] or "import-component-ai" in short["next_step"]
+
+    st["component_structure_requests"] = []
+    st["stage"] = "classification_completed"
+    st["classification_summary"] = {"status": "classification_completed", "ai_tasks_missing": 0}
+    p._save_state(run, st)
+    assert cli_main(["status", "--run-dir", str(run)]) == 0
+    assert "finalize" in json.loads(capsys.readouterr().out)["next_step"]
+
+    # CLI confirm-components 非对象 --decisions 报错
+    assert cli_main(["confirm-components", "--run-dir", str(run), "--decisions", "123"]) == 1
+
+
+def test_short_status_progress_and_import_finalize_receipts(tmp_path: Path, capsys) -> None:
+    from cashflow_direct import pipeline as p
+
+    in_dir = tmp_path / "in"
+    in_dir.mkdir()
+    source = write_ai_end_to_end_case(in_dir)
+    run_dir = _prepare_to_ai(tmp_path / "r1m", source, "1M")
+    state = _state(run_dir)
+    assert cli_main(["status", "--run-dir", str(run_dir)]) == 0
+    short = json.loads(capsys.readouterr().out)
+    for key in (
+        "business_count", "business_auto", "business_manual",
+        "business_pending_ai", "business_pending_human",
+        "ai_task_count", "ai_valid_count", "ai_terminal_failure_count",
+        "ai_unverified_count", "ai_todo_count", "structure_todo_count", "next_step",
+    ):
+        assert key in short, key
+    assert short["business_count"] == len(state["decisions"])
+    assert short["ai_task_count"] == len(state["ai_tasks"])
+    assert short["ai_todo_count"] > 0
+
+    # 跨轮：ai_tasks 追加了尚未放行的后续任务，不能用总任务数减 valid，也不能泄露未放行编号
+    manifest_ids = list(state["ai_batch_manifest"]["task_ids"])
+    unreleased_id = "TASK-UNRELEASED-FUTURE"
+    extra = dict(state["ai_tasks"][0])
+    extra["task_id"] = unreleased_id
+    extra["context"] = str(extra.get("context", "")) + "；独立复核B：未放行"
+    st = p._load_state(run_dir)
+    st["ai_tasks"].append(extra)
+    p._save_state(run_dir, st)
+    assert cli_main(["status", "--run-dir", str(run_dir)]) == 0
+    cross_short = json.loads(capsys.readouterr().out)
+    assert unreleased_id not in cross_short["pending_task_ids"]
+    closed_for_todo = (
+        {str(v["task_id"]) for v in state.get("structured_ai_validation", {}).get("valid_results", ())}
+        | {str(v) for v in state.get("ai_terminal_failure_ids", ())}
+        | {str(v) for v in state.get("ai_unverified_task_ids", ())}
+    )
+    assert cross_short["ai_todo_count"] == sum(
+        1 for t in st["ai_tasks"] if str(t["task_id"]) not in closed_for_todo
+    )
+    assert cross_short["ai_active_todo_count"] == sum(1 for t in _active_pending(state))
+    assert unreleased_id not in cross_short["pending_task_ids"]
+
+    # 清理注入的假任务后再做真实导入
+    clean_st = p._load_state(run_dir)
+    clean_st["ai_tasks"] = [t for t in clean_st["ai_tasks"] if t["task_id"] != unreleased_id]
+    p._save_state(run_dir, clean_st)
+
+    # import-ai 回执带同一简短核心统计且保留原字段
+    pending = _active_pending(state)
+    rp = _write_payloads(tmp_path / "one.jsonl", [_structured_ai_payload(pending[0])])
+    assert cli_main(["import-ai", "--run-dir", str(run_dir), "--result-path", str(rp)]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert "status" in receipt and "valid_count" in receipt and "errors" in receipt
+    assert "progress" in receipt
+    assert receipt["progress"]["ai_task_count"] == len(_state(run_dir)["ai_tasks"])
+    assert "business_count" in receipt["progress"] and "next_step" in receipt["progress"]
+
+    finish_dir = tmp_path / "finish"
+    finish_dir.mkdir()
+    _finish_1m(run_dir, finish_dir)
+    assert cli_main(["finalize", "--run-dir", str(run_dir)]) == 0
+    final_receipt = json.loads(capsys.readouterr().out)
+    assert "workbook_path" in final_receipt and "overall_status" in final_receipt
+    assert final_receipt["progress"]["business_count"] > 0
+    assert final_receipt["progress"]["next_step"]
+
+
+def test_短状态无进展提示与结构异常同时体现不互相遮盖(tmp_path: Path) -> None:
+    from cashflow_direct import pipeline as p
+
+    trace = tmp_path / "计算留痕数据"
+    trace.mkdir()
+    state = {
+        "run_id": "R-BOTH",
+        "stage": "waiting_ai",
+        "ai_no_progress_imports": 2,
+        "component_structure_requests": ["坏格式待办行"],
+    }
+    (trace / "运行状态.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8-sig")
+    short = p.build_short_progress(state, tmp_path)
+    assert short.get("structure_tampered") is True
+    assert "无进展" in short["next_step"]
+    assert "结构" in short["next_step"]

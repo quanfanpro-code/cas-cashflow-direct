@@ -114,6 +114,7 @@ class ComponentStructureRequest:
     unresolved_entry_ids: tuple[str, ...] = ()
     search_complete: bool = True
     exposure_cent: int = 0
+    suggested_agent_plan: Mapping[str, object] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1361,6 +1362,7 @@ def build_cashflow_components(
                         voucher_key, sum(s.amount_cent for s in plan.pending_cash_shares), (), search.reason,
                         search.candidates, plan.unresolved_entry_ids, search.search_complete,
                         max((abs(s.amount_cent) for s in plan.pending_cash_shares), default=0),
+                        search.suggested_agent_plan,
                     ))
                 continue
             built, internal = _voucher_components(

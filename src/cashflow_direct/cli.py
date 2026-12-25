@@ -84,6 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--decisions", required=True, help="字段映射确认 JSON")
         elif name == "confirm-account-mapping":
             command.add_argument("--decisions", required=True, help="客户一级科目映射确认 JSON")
+            command.add_argument("--source", choices=("user", "model"), default="model", help="确认来源：user 用户确认，model 模型判断（默认）")
         elif name == "confirm-cash":
             command.add_argument("--decisions", required=True, help="现金范围决定 JSON")
         elif name == "confirm-notes":
@@ -107,8 +108,12 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--source-note", required=True, help="补充数据的资料来源说明")
         elif name == "import-dictionary":
             command.add_argument("--result-path", required=True, help="科目语义 AI 返回结果 JSONL")
+            command.add_argument("--execution-windows", default=None, help="执行窗口记录 JSON 文件路径或 JSON 数组字符串（128K核验读写来源）")
+            command.add_argument("--session-id", default=None, help="执行会话标识（128K简便核验方式，单会话可覆盖本次多条）")
         elif name == "import-summary":
             command.add_argument("--result-path", required=True, help="摘要语义 AI 返回结果 JSONL")
+            command.add_argument("--execution-windows", default=None, help="执行窗口记录 JSON 文件路径或 JSON 数组字符串（128K核验读写来源）")
+            command.add_argument("--session-id", default=None, help="执行会话标识（128K简便核验方式，单会话可覆盖本次多条）")
         elif name == "import-ai":
             command.add_argument("--result-path", required=True, help="AI 返回结果 JSONL")
             command.add_argument("--run-id", default=None, help="核对本次导入所属运行编号")
@@ -150,63 +155,14 @@ def _compact_import_payload(payload: dict) -> dict:
 
 
 def _short_status_summary(state: dict, run_dir: Path | None = None) -> dict:
-    from cashflow_direct.state_integrity import assert_ai_batch_manifest_consistent
+    from cashflow_direct.pipeline import build_short_progress
 
     summary = {
         key: state[key]
         for key in ("run_id", "stage", "company_name", "overall_status")
         if key in state
     }
-    classification = state.get("classification_summary")
-    if isinstance(classification, dict):
-        summary["classification_status"] = classification.get("status", "")
-        summary["ai_tasks_missing"] = classification.get("ai_tasks_missing", 0)
-    validation = state.get("structured_ai_validation")
-    if isinstance(validation, dict) and validation.get("status"):
-        summary["ai_status"] = validation.get("status")
-    manifest = state.get("ai_batch_manifest")
-    if isinstance(manifest, dict):
-        summary["active_batch_files"] = list(manifest.get("active_files", ()))
-        summary["active_batch_id"] = manifest.get("batch_id", "")
-        summary["active_review_rounds"] = sorted({
-            str(item.get("round", "")) for item in manifest.get("batches", ())
-            if isinstance(item, dict)
-        })
-        summary["deferred_task_count"] = len(manifest.get("deferred_task_ids", ()))
-    if run_dir is not None:
-        try:
-            assert_ai_batch_manifest_consistent(Path(run_dir), state)
-        except RuntimeError as exc:
-            summary["ai_batch_error"] = str(exc)
-    stage = str(state.get("stage", ""))
-    pending_ids: list[str] = []
-    if stage == "waiting_dictionary" and isinstance(state.get("account_dictionary"), dict):
-        pending_ids = [str(v) for v in state["account_dictionary"].get("missing_ids", ())]
-    elif stage in {"waiting_summary_semantics", "summary_semantics_completed"} and isinstance(state.get("summary_semantics"), dict):
-        pending_ids = [str(v) for v in state["summary_semantics"].get("missing_ids", ())]
-    elif stage == "waiting_component_structure_ai" and isinstance(state.get("component_structure_ai_validation"), dict):
-        pending_ids = [str(v) for v in state["component_structure_ai_validation"].get("missing_ids", ())]
-    elif isinstance(state.get("structured_ai_validation"), dict):
-        pending_ids = [str(v) for v in state["structured_ai_validation"].get("missing_ids", ())]
-    summary["pending_task_ids"] = pending_ids
-    if state.get("context_mode"):
-        summary["context_mode"] = state["context_mode"]
-    if summary.get("ai_batch_error"):
-        summary["next_step"] = "先核对并修复当前有效批次归属，再导入或派发"
-    elif stage == "waiting_ai" and int(state.get("ai_no_progress_imports", 0) or 0) >= 1:
-        summary["next_step"] = "已检测到无进展重复提交：停止重复提交空包或旧结果；按当前有效批次和未完成编号在新执行窗口生成新结果后再 import-ai"
-    elif stage == "waiting_ai":
-        summary["next_step"] = (
-            f"仅派发当前放行批次 {summary.get('active_batch_id', '')} 并提交结果后执行 import-ai"
-            if summary.get("active_batch_files")
-            else "按未完成清单执行当前AI任务并执行 import-ai"
-        )
-    elif stage == "waiting_human":
-        summary["next_step"] = "执行 finalize 输出含人工待办事项的底稿（正常流程无需先执行 confirm-manual，如需修改个别决定再执行 confirm-manual）"
-    elif stage == "finalized":
-        summary["next_step"] = "运行已定稿，按需查看交付文件与复核说明"
-    else:
-        summary["next_step"] = f"按阶段 {stage or '当前进度'} 继续下一程序步骤"
+    summary.update(build_short_progress(state, run_dir))
     return summary
 
 
@@ -253,15 +209,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = confirm_mapping(Path(arguments.run_dir), json.loads(arguments.decisions))
         elif arguments.command == "confirm-account-mapping":
             result = confirm_account_mapping(
-                Path(arguments.run_dir), json.loads(arguments.decisions)
+                Path(arguments.run_dir), json.loads(arguments.decisions), source=arguments.source
             )
         elif arguments.command == "confirm-cash":
             result = confirm_cash_scope(Path(arguments.run_dir), json.loads(arguments.decisions))
         elif arguments.command == "confirm-notes":
             result = confirm_company_notes(Path(arguments.run_dir), json.loads(arguments.decisions))
         elif arguments.command == "confirm-components":
+            decisions = _load_json_argument(arguments.decisions)
+            if not isinstance(decisions, dict):
+                raise ValueError("confirm-components 的 --decisions 必须是 JSON 对象（内联 JSON 或文件路径）")
             result = confirm_component_structure(
-                Path(arguments.run_dir), json.loads(arguments.decisions)
+                Path(arguments.run_dir), decisions
             )
         elif arguments.command == "import-component-ai":
             result = import_component_structure_ai_results(
@@ -277,10 +236,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         elif arguments.command == "scan-accounts":
             result = scan_accounts(Path(arguments.run_dir))
-        elif arguments.command == "import-dictionary":
-            result = import_dictionary_results(Path(arguments.run_dir), Path(arguments.result_path))
-        elif arguments.command == "import-summary":
-            result = import_summary_results(Path(arguments.run_dir), Path(arguments.result_path))
+        elif arguments.command in {"import-dictionary", "import-summary"}:
+            raw_sem_windows = (
+                _load_json_argument(arguments.execution_windows)
+                if arguments.execution_windows else None
+            )
+            sem_windows = tuple(raw_sem_windows) if isinstance(raw_sem_windows, list) else (
+                tuple(raw_sem_windows.values()) if isinstance(raw_sem_windows, dict) else None
+            )
+            if arguments.command == "import-dictionary":
+                result = import_dictionary_results(
+                    Path(arguments.run_dir), Path(arguments.result_path),
+                    execution_windows=sem_windows, session_id=arguments.session_id,
+                )
+            else:
+                result = import_summary_results(
+                    Path(arguments.run_dir), Path(arguments.result_path),
+                    execution_windows=sem_windows, session_id=arguments.session_id,
+                )
         elif arguments.command == "classify":
             result = run_classification(Path(arguments.run_dir))
         elif arguments.command == "import-ai":
@@ -323,6 +296,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = asdict(result) if hasattr(result, "__dataclass_fields__") else result
         if arguments.command in {"import-ai", "import-summary", "import-dictionary", "import-component-ai"} and isinstance(payload, dict):
             payload = _compact_import_payload(payload)
+        if arguments.command in {"import-ai", "finalize"} and isinstance(payload, dict):
+            from cashflow_direct.pipeline import build_short_progress
+
+            run_dir = Path(arguments.run_dir)
+            state_file = run_dir / "计算留痕数据" / "运行状态.json"
+            if state_file.is_file():
+                latest_state = json.loads(state_file.read_text(encoding="utf-8-sig"))
+                progress = build_short_progress(latest_state, run_dir)
+                payload["progress"] = {
+                    key: progress[key]
+                    for key in (
+                        "business_count", "business_auto", "business_manual",
+                        "business_pending_ai", "business_pending_human",
+                        "ai_task_count", "ai_valid_count", "ai_terminal_failure_count",
+                        "ai_unverified_count", "ai_todo_count", "structure_todo_count", "next_step",
+                    )
+                }
         print(json.dumps(payload, ensure_ascii=False, default=str))
         return 0
     except Exception as exc:

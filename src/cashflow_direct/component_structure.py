@@ -63,6 +63,7 @@ class StructureSearchResult:
     candidates: tuple[VoucherStructurePlan, ...]
     search_complete: bool
     reason: str
+    suggested_agent_plan: Mapping[str, object] | None = None
 
 
 def _balance(row: NormalizedEntry) -> int:
@@ -259,7 +260,47 @@ def plan_from_agent_proposal(entries: Sequence[NormalizedEntry], cash_entry_ids:
                  [by_id[key] for key in cash_entry_ids if key in by_id])
     errors = validate_structure_plan(plan, rows, cash_entry_ids)
     if plan.unresolved_entry_ids or plan.pending_cash_shares or errors:
-        raise ValueError("Agent 业务组成未覆盖原始行或现金来源，或金额不守恒：" + "；".join(errors))
+        details = list(errors)
+        noncash_allocated = defaultdict(int)
+        cash_allocated = defaultdict(int)
+        for group in plan.business_groups:
+            ids = (*group.main_entry_ids, *group.settlement_entry_ids)
+            shares = group.entry_shares or tuple(
+                StructureEntryShare(i, _balance(by_id[i])) for i in ids if i in by_id
+            )
+            for share in shares:
+                noncash_allocated[share.entry_id] += share.amount_cent
+            for share in group.cash_shares:
+                cash_allocated[share.entry_id] += share.amount_cent
+        for group in plan.noncash_groups:
+            for entry_id in group.entry_ids:
+                if entry_id in by_id:
+                    noncash_allocated[entry_id] += _balance(by_id[entry_id])
+
+        def row_detail(label: str, row: NormalizedEntry, assigned: int) -> str:
+            original = _balance(row)
+            return (
+                f"{label}原始行号{row.entry_id}(源表第{row.source.row_start}行)，"
+                f"科目{row.account_name}，原金额{original}，分配{assigned}，差额{original - assigned}"
+            )
+
+        reported = set()
+        for entry_id in plan.unresolved_entry_ids:
+            if entry_id in by_id:
+                details.append(row_detail("遗漏", by_id[entry_id], noncash_allocated[entry_id]))
+                reported.add(entry_id)
+        for share in plan.pending_cash_shares:
+            if share.entry_id in by_id and share.entry_id not in reported:
+                details.append(row_detail("遗漏", by_id[share.entry_id], cash_allocated[share.entry_id]))
+                reported.add(share.entry_id)
+        for row in rows:
+            if row.entry_id in reported:
+                continue
+            assigned = (cash_allocated[row.entry_id] if row.entry_id in cash_ids
+                        else noncash_allocated[row.entry_id])
+            if assigned != _balance(row):
+                details.append(row_detail("错配或金额不平", row, assigned))
+        raise ValueError("Agent 业务组成未覆盖原始行或现金来源，或金额不守恒：" + "；".join(details))
     return plan
 
 
@@ -446,8 +487,8 @@ def _reciprocal_counterpart_groups(rows, cash, policy, *, allow_partial=False, u
     return tuple(result)
 
 
-def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids: Sequence[str],
-                              policy: Mapping[str, object], *, use_summary: bool = True) -> StructureSearchResult:
+def _resolve_voucher_structure_base(entries: Sequence[NormalizedEntry], cash_entry_ids: Sequence[str],
+                                    policy: Mapping[str, object], *, use_summary: bool = True) -> StructureSearchResult:
     rows = tuple(sorted(entries, key=lambda r: r.entry_id))
     cash_ids = set(cash_entry_ids)
     if (not rows or not cash_ids or len({r.entry_id for r in rows}) != len(rows)
@@ -692,6 +733,126 @@ def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids
     if errors:
         raise ValueError("业务组成不变量失败：" + "；".join(errors))
     return StructureSearchResult(plan, candidates, complete, reason)
+
+
+def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids: Sequence[str],
+                              policy: Mapping[str, object], *, use_summary: bool = True) -> StructureSearchResult:
+    result = _resolve_voucher_structure_base(entries, cash_entry_ids, policy, use_summary=use_summary)
+    if not result.plan.unresolved_entry_ids and not result.plan.pending_cash_shares:
+        return result
+    return _resolve_mutual_mixed_sign_pairs(
+        entries, cash_entry_ids, policy, use_summary=use_summary, base_result=result,
+    )
+
+
+def _resolve_mutual_mixed_sign_pairs(entries: Sequence[NormalizedEntry], cash_entry_ids: Sequence[str],
+                                    policy: Mapping[str, object], *, use_summary: bool,
+                                    base_result: StructureSearchResult) -> StructureSearchResult:
+    """原方法未闭合且同业务组同科目混合正负时，只生成互指、金额相反、双向唯一的配对建议，不改原 plan。"""
+    rows = tuple(sorted(entries, key=lambda r: r.entry_id))
+    cash_ids = set(cash_entry_ids)
+    if not base_result.search_complete or not rows:
+        return base_result
+    all_cash = [r for r in rows if r.entry_id in cash_ids]
+    noncash_groups = list(base_result.plan.noncash_groups)
+    used_nc = {i for g in noncash_groups for i in g.entry_ids}
+    rem_nc = [r for r in rows if r.entry_id not in cash_ids and r.entry_id not in used_nc]
+    if len(rem_nc) > int(policy["max_relation_rows"]):
+        return base_result
+    by_group_account: dict[tuple[str, str], list[int]] = defaultdict(list)
+    for row in rem_nc:
+        if row.account_name:
+            by_group_account[(row.summary, row.account_name)].append(_balance(row))
+    mixed_groups = {
+        key for key, values in by_group_account.items()
+        if any(v > 0 for v in values) and any(v < 0 for v in values)
+    }
+    eligible = [r for r in rem_nc if (r.summary, r.account_name) in mixed_groups]
+    if not eligible:
+        return base_result
+    pool = (*rem_nc, *all_cash)
+    match_map = {
+        item.entry_id: [
+            other for other in pool
+            if other.entry_id != item.entry_id
+            and not (item.entry_id in cash_ids and other.entry_id in cash_ids)
+            and _reciprocal_counterparts(item, other)
+            and _balance(other) == -_balance(item) != 0
+        ]
+        for item in pool
+    }
+    used: set[str] = set()
+    paired_cash_groups = []
+    paired_noncash_groups = []
+    for row in eligible:
+        if row.entry_id in used or len(match_map[row.entry_id]) != 1:
+            continue
+        other = match_map[row.entry_id][0]
+        if other.entry_id in used or len(match_map[other.entry_id]) != 1:
+            continue
+        if match_map[other.entry_id][0].entry_id != row.entry_id:
+            continue
+        used.update((row.entry_id, other.entry_id))
+        if other.entry_id in cash_ids:
+            cash_share = StructureCashShare(other.entry_id, _balance(other))
+            paired_cash_groups.append(StructureBusinessGroup(
+                stable_id("BG", row.entry_id, other.entry_id, repr((cash_share.amount_cent,))),
+                (row.entry_id,), (), (cash_share,),
+                (*_evidence((row,), "reciprocal_counterpart_exact_amount"),
+                 *_evidence((other,), "cash_source")),
+            ))
+        else:
+            pair_rows = tuple(sorted((row, other), key=lambda x: x.entry_id))
+            ids = tuple(x.entry_id for x in pair_rows)
+            paired_noncash_groups.append(StructureNonCashGroup(
+                stable_id("NC", *ids), ids,
+                _evidence(pair_rows, "reciprocal_counterpart_noncash"),
+            ))
+    if not used:
+        return base_result
+    left_rows = [r for r in rows if r.entry_id not in used_nc and r.entry_id not in used]
+    left_cash_ids = tuple(r.entry_id for r in left_rows if r.entry_id in cash_ids)
+    business_groups = list(paired_cash_groups)
+    all_noncash_groups = [*noncash_groups, *paired_noncash_groups]
+    if left_rows and not left_cash_ids:
+        return base_result
+    if left_rows:
+        sub = _resolve_voucher_structure_base(left_rows, left_cash_ids, policy, use_summary=use_summary)
+        if sub.plan.unresolved_entry_ids or sub.plan.pending_cash_shares:
+            return base_result
+        business_groups.extend(sub.plan.business_groups)
+        all_noncash_groups.extend(sub.plan.noncash_groups)
+    plan = _plan(rows[0].voucher_key, business_groups, all_noncash_groups, rows, all_cash)
+    if (plan.unresolved_entry_ids or plan.pending_cash_shares
+            or validate_structure_plan(plan, rows, cash_ids)):
+        return base_result
+    proposal: dict[str, object] = {
+        "business_groups": [
+            {
+                "main_entry_ids": list(g.main_entry_ids),
+                "settlement_entry_ids": list(g.settlement_entry_ids),
+                "cash_shares": [
+                    {"entry_id": s.entry_id, "amount_cent": s.amount_cent} for s in g.cash_shares
+                ],
+                **({
+                    "entry_shares": [
+                        {"entry_id": s.entry_id, "amount_cent": s.amount_cent} for s in g.entry_shares
+                    ]
+                } if g.entry_shares else {}),
+            }
+            for g in plan.business_groups
+        ],
+        "noncash_groups": [{"entry_ids": list(g.entry_ids)} for g in plan.noncash_groups],
+    }
+    try:
+        plan_from_agent_proposal(rows, tuple(r.entry_id for r in all_cash), proposal)
+    except ValueError:
+        return base_result
+    return StructureSearchResult(
+        base_result.plan, base_result.candidates, base_result.search_complete,
+        base_result.reason + "；附建议方案：同业务组同科目混合正负按互指等额反向逐行配对，可直接用于确认",
+        suggested_agent_plan=proposal,
+    )
 
 
 def validate_structure_plan(plan: VoucherStructurePlan, entries: Sequence[NormalizedEntry],

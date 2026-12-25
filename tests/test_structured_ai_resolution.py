@@ -1151,3 +1151,355 @@ def test_resolved_source_conflict_recompares_the_original_item() -> None:
     assert resolved.evidence_score == 50
     assert resolved.resolved is True
     assert resolved.decision_action == "automatic_keep"
+
+
+def _tagged_task(task_id: str, slot: str) -> AITask:
+    from dataclasses import replace as dc_replace
+
+    task = _task(task_id)
+    return dc_replace(task, context=f"{task.context}；独立复核{slot}：不得查看另一复核结果")
+
+
+def test_double_review_tagged_round_only_uses_current_task_id_results() -> None:
+    decision = _decision(
+        original_state="blank", materiality="M1", action="double_ai_review",
+        review_policy="blank_low_majority",
+    )
+    task_a1 = _tagged_task("AI-A1", "A")
+    task_b1 = _tagged_task("AI-B1", "B")
+    task_a2 = _tagged_task("AI-A2", "A")
+    task_b2 = _tagged_task("AI-B2", "B")
+    from dataclasses import replace as dc_replace
+
+    r_a1 = dc_replace(_result("AI-A1", candidate="CFO-03"), review_round="A")
+    r_b1 = dc_replace(_result("AI-B1", candidate="CFO-03"), review_round="B")
+    r_a2 = dc_replace(_result("AI-A2", candidate="CFO-01"), review_round="A")
+    r_b2 = dc_replace(_result("AI-B2", candidate="CFO-01"), review_round="B")
+
+    resolved = resolve_structured_ai_results(
+        (decision,),
+        (task_a1, task_b1, task_a2, task_b2),
+        (r_a1, r_b1, r_a2, r_b2),
+        ITEM_NAMES,
+        ITEM_DIRECTIONS,
+    )[0]
+
+    assert resolved.decision_action == "automatic_fill"
+    assert resolved.system_item_id == "CFO-01"
+
+
+def test_tagged_round_never_borrows_single_answer_or_mixes_unrelated_results() -> None:
+    decision = _decision(
+        original_state="blank", materiality="M1", action="ai_double_followup_review",
+        review_policy="blank_low_majority",
+    )
+    task_single = _task("AI-single")
+    task_a = _tagged_task("AI-cur-A", "A")
+    task_b = _tagged_task("AI-cur-B", "B")
+    r_single = _result("AI-single", candidate="CFO-01")
+    r_legacy = _result("AI-legacy", candidate="CFO-03")
+
+    # A 已失败但无有效结果、B 无结果时，首轮 single 答案不得补位成 2 份。
+    with pytest.raises(ValueError, match="结果不完整"):
+        resolve_structured_ai_results(
+            (decision,),
+            (task_single, task_a, task_b),
+            (r_single,),
+            ITEM_NAMES,
+            ITEM_DIRECTIONS,
+            failed_task_ids={task_a.task_id},
+        )
+
+    # 本轮 A、B 均无有效票，其他无标签答案不得触发 [-2:] 回退充数。
+    with pytest.raises(ValueError, match="结果不完整"):
+        resolve_structured_ai_results(
+            (decision,),
+            (task_single, task_a, task_b),
+            (r_single, r_legacy),
+            ITEM_NAMES,
+            ITEM_DIRECTIONS,
+        )
+
+
+def test_third_review_all_tagged_failed_does_not_borrow_first_round_result() -> None:
+    decision = _decision(
+        original_state="blank", materiality="M1", action="ai_third_review",
+        review_policy="blank_low_majority",
+    )
+    tasks = [_task("F")] + [_tagged_task("R" + slot, slot) for slot in "ABC"]
+    baseline = resolve_structured_ai_results(
+        [decision], tasks, [], ITEM_NAMES, ITEM_DIRECTIONS,
+        failed_task_ids={"RA", "RB", "RC"},
+    )[0]
+
+    resolved = resolve_structured_ai_results(
+        [decision], tasks, [_result("F", candidate="CFO-01")],
+        ITEM_NAMES, ITEM_DIRECTIONS,
+        failed_task_ids={"RA", "RB", "RC"},
+    )[0]
+
+    assert resolved.decision_action == baseline.decision_action
+    assert resolved.resolved == baseline.resolved
+
+
+def test_blank_low_single_open_source_pseudo_facts_treated_as_missing_evidence() -> None:
+    from cashflow_direct.ai_review import (
+        recalculate_ai_evidence,
+        validate_structured_ai_results,
+    )
+    from dataclasses import replace as dc_replace
+
+    task = AITask(
+        task_id="AI-open",
+        component_id="CMP-1",
+        context="摘要原文：收到货款；完整对方科目路径：合同负债_销售",
+        original_item="",
+        system_item_id="CFO-01",
+        rule_evidence="系统候选仅供复核",
+        candidate_item_ids=("CFO-01", "CFO-03", "CFO-05"),
+        summary_candidate_item_ids=("CFO-01", "CFO-03", "CFO-05"),
+        account_path_candidate_item_ids=("CFO-01", "CFO-03", "CFO-05"),
+        open_candidate_sources=("summary", "account_path"),
+    )
+    payload = {
+        "task_id": "AI-open",
+        "component_id": "CMP-1",
+        "summary": {
+            "candidate_item_id": "CFO-01",
+            "quality": "strong",
+            "basis_text": "收到货款",
+            "classification_facts": ["action:货款"],
+            "conflict": False,
+        },
+        "account_path": {
+            "candidate_item_id": "CFO-01",
+            "quality": "medium",
+            "basis_text": "合同负债_销售",
+            "classification_facts": ["account:销售"],
+            "conflict": False,
+        },
+        "sources_independent": False,
+        "business_conflict": False,
+        "direction_status": "compatible",
+        "reason": "开放范围线索复核",
+        "alternative_item_ids": [],
+        "note_ids": [],
+        "review_round": "single",
+        "reviewer_id": "reviewer-open",
+        "model_id": "test-model",
+        "reviewed_at": "2026-12-25T10:00:00+08:00",
+        "prior_result_difference": "首轮复核",
+    }
+    validation = validate_structured_ai_results(
+        (task,), (payload,), {"CFO-01", "CFO-03", "CFO-05"}
+    )
+    # 伪事实不在导入阶段拒收，避免技术返工；但 blank_low_single 按两侧缺证处理。
+    assert validation.valid_results, validation.invalid_ids
+    result = validation.valid_results[0]
+    assert recalculate_ai_evidence(result, strict_open=True).candidate_item_id == ""
+
+    decision = _decision(
+        original_state="blank", materiality="M1", action="ai_review",
+        review_policy="blank_low_single",
+    )
+    unresolved = resolve_structured_ai_results(
+        (decision,), (task,), (result,), ITEM_NAMES, ITEM_DIRECTIONS
+    )[0]
+    assert unresolved.resolved is False
+    assert unresolved.decision_action not in {"automatic_fill", "double_ai_review", "ai_third_review"}
+
+    # 真正提供不同业务事实的开放候选仍可使用。
+    real_payload = {**payload}
+    real_payload["summary"] = {
+        **payload["summary"],
+        "candidate_item_id": "CFO-03",
+        "quality": "weak",
+        "classification_facts": ["action:sale_collection"],
+    }
+    real_payload["account_path"] = {
+        "candidate_item_id": "",
+        "candidate_item_ids": [],
+        "quality": "invalid",
+        "basis_text": "",
+        "classification_facts": [],
+        "conflict": False,
+    }
+    real_validation = validate_structured_ai_results(
+        (task,), (real_payload,), {"CFO-01", "CFO-03", "CFO-05"}
+    )
+    assert real_validation.valid_results, real_validation.invalid_ids
+    filled = resolve_structured_ai_results(
+        (decision,), (task,), real_validation.valid_results, ITEM_NAMES, ITEM_DIRECTIONS
+    )[0]
+    assert filled.decision_action == "automatic_fill"
+    assert filled.system_item_id == "CFO-03"
+    assert filled.summary_candidate_item_ids == ("CFO-03",)
+    assert filled.account_path_candidate_item_ids == ()
+
+
+def test_non_low_open_source_pseudo_facts_keep_original_review_policy() -> None:
+    from dataclasses import replace as dc_replace
+    from cashflow_direct.ai_review import validate_structured_ai_results
+
+    decision = _decision(
+        original_state="blank", materiality="M1", action="double_ai_review",
+        review_policy="blank_low_majority",
+    )
+    task_a = _task("AI-A")
+    task_b = _task("AI-B")
+    task_open = dc_replace(
+        task_a,
+        open_candidate_sources=("summary",),
+        summary_candidate_item_ids=("CFO-01", "CFO-03", "CFO-05"),
+    )
+    task_open_b = dc_replace(
+        task_b,
+        open_candidate_sources=("summary",),
+        summary_candidate_item_ids=("CFO-01", "CFO-03", "CFO-05"),
+    )
+    payload = {
+        "task_id": "AI-A",
+        "component_id": "CMP-1",
+        "summary": {
+            "candidate_item_id": "CFO-01",
+            "quality": "weak",
+            "basis_text": "销售回款",
+            "classification_facts": ["action:货款"],
+            "conflict": False,
+        },
+        "account_path": {
+            "candidate_item_id": "CFO-01",
+            "quality": "medium",
+            "basis_text": "合同负债",
+            "classification_facts": ["account:contract_liability"],
+            "conflict": False,
+        },
+        "sources_independent": False,
+        "business_conflict": False,
+        "direction_status": "compatible",
+        "reason": "开放来源弱线索与非低额双复核",
+        "alternative_item_ids": [],
+        "note_ids": [],
+        "review_round": "single",
+        "reviewer_id": "reviewer-a",
+        "model_id": "test-model",
+        "reviewed_at": "2026-12-25T10:00:00+08:00",
+        "prior_result_difference": "首轮",
+    }
+    p_a = dict(payload)
+    p_b = {**payload, "task_id": "AI-B", "reviewer_id": "reviewer-b"}
+    validation = validate_structured_ai_results(
+        (task_open, task_open_b), (p_a, p_b), {"CFO-01", "CFO-03", "CFO-05"}
+    )
+    assert len(validation.valid_results) == 2
+
+    resolved = resolve_structured_ai_results(
+        (decision,), (task_open, task_open_b), validation.valid_results,
+        ITEM_NAMES, ITEM_DIRECTIONS,
+    )[0]
+    assert resolved.decision_action == "automatic_fill"
+    assert resolved.system_item_id == "CFO-01"
+
+
+def test_blank_low_single_open_source_truncated_prefix_copy_uses_low_fallback() -> None:
+    from dataclasses import replace as dc_replace
+
+    from cashflow_direct.ai_review import (
+        _substantive_facts,
+        recalculate_ai_evidence,
+        validate_structured_ai_results,
+    )
+    from cashflow_direct.blank_original_fallback import apply_blank_original_fallback
+    from cashflow_direct.models import CashflowComponent, MaterialityAmounts
+
+    basis = "收到宁波云岫精密仪器有限公司年度传感器备件采购预付款"
+    task = AITask(
+        task_id="AI-open-truncated",
+        component_id="CMP-1",
+        context=f"摘要原文：{basis}；完整对方科目路径：合同负债_销售",
+        original_item="",
+        system_item_id="CFO-01",
+        rule_evidence="系统候选仅供复核",
+        candidate_item_ids=("CFO-01", "CFO-03", "CFO-05"),
+        summary_candidate_item_ids=("CFO-01", "CFO-03", "CFO-05"),
+        account_path_candidate_item_ids=("CFO-01", "CFO-03", "CFO-05"),
+        open_candidate_sources=("summary", "account_path"),
+    )
+    # 去收付前缀后从原文开头机械截一段（或连前缀一起截），都仍是照抄。
+    for truncated in ("宁波云岫精密仪器有限公司年度", "收到宁波云岫精密仪器"):
+        assert not _substantive_facts(
+            [f"business:{truncated}"], basis, ("CFO-01",), open_source=True, strict_open=True
+        )
+
+    payload = {
+        "task_id": "AI-open-truncated",
+        "component_id": "CMP-1",
+        "summary": {
+            "candidate_item_id": "CFO-01",
+            "quality": "strong",
+            "basis_text": basis,
+            "classification_facts": ["business:宁波云岫精密仪器有限公司年度"],
+            "conflict": False,
+        },
+        "account_path": {
+            "candidate_item_id": "CFO-01",
+            "quality": "medium",
+            "basis_text": "合同负债_销售",
+            "classification_facts": ["account:销售"],
+            "conflict": False,
+        },
+        "sources_independent": False,
+        "business_conflict": False,
+        "direction_status": "compatible",
+        "reason": "开放范围线索复核",
+        "alternative_item_ids": [],
+        "note_ids": [],
+        "review_round": "single",
+        "reviewer_id": "reviewer-open",
+        "model_id": "test-model",
+        "reviewed_at": "2026-12-25T10:00:00+08:00",
+        "prior_result_difference": "首轮复核",
+    }
+    validation = validate_structured_ai_results(
+        (task,), (payload,), {"CFO-01", "CFO-03", "CFO-05"}
+    )
+    assert validation.valid_results, validation.invalid_ids
+    result = validation.valid_results[0]
+    assert recalculate_ai_evidence(result, strict_open=True).candidate_item_id == ""
+
+    decision = _decision(
+        original_state="blank", materiality="M1", action="ai_review",
+        review_policy="blank_low_single",
+    )
+    unresolved = resolve_structured_ai_results(
+        (decision,), (task,), (result,), ITEM_NAMES, ITEM_DIRECTIONS
+    )[0]
+    assert unresolved.resolved is False
+    fallback = apply_blank_original_fallback(
+        CashflowComponent(
+            component_id="CMP-1", voucher_key="V-OPEN", summary="备件预付款", cash_delta_cent=50000
+        ),
+        unresolved,
+        MaterialityAmounts(overall_cent=200000, performance_cent=100000, trivial_cent=10000),
+        tuple(ITEM_NAMES),
+        ITEM_DIRECTIONS,
+    )
+    assert fallback.decision_source == "system_low_amount_fallback"
+    assert fallback.resolved is True
+
+    # 独立业务说明与有效受控事实仍保留。
+    assert _substantive_facts(
+        ["business:客户备件订金结算安排"], basis, ("CFO-03",), open_source=True, strict_open=True
+    )
+    kept = recalculate_ai_evidence(
+        dc_replace(
+            result,
+            summary=dc_replace(
+                result.summary, quality=EvidenceQuality.WEAK,
+                candidate_item_id="CFO-03",
+                candidate_item_ids=("CFO-03",), classification_facts=("action:sale_collection",),
+            ),
+        ),
+        strict_open=True,
+    )
+    assert kept.candidate_item_id == "CFO-03"

@@ -367,3 +367,125 @@ def test_互盲任务三次无效仍走三次失败出口且同结果幂等(tmp_
     assert second.status in {"AI 未完成", "AI 已完成"}
     assert ta2["task_id"] in _valid_ids(run2)
     assert after2["ai_task_receipts"][ta2["task_id"]] == receipts1[ta2["task_id"]]
+
+
+def test_128K互盲首次核验失败停原包保留已通过且真实缺证走原流程(tmp_path: Path) -> None:
+    from unittest import mock
+
+    from scripts.串行上下文调度 import initialize, start_dispatch
+    from tests.互盲合成辅助 import append_session_steps
+
+    root = tmp_path / "case128blind"
+    root.mkdir()
+    source = write_ai_batch_case(root, 2)
+    pre = run_preflight(
+        [source], ("1000000", "50000", "10000"), root / "out", context_mode="128K",
+    )
+    confirm_cash_scope(pre.run_dir, pre.recommended_cash_decisions)
+    mark_dictionary_complete(pre.run_dir)
+    run_classification(pre.run_dir)
+    run_dir = pre.run_dir
+    s0 = p._load_state(run_dir)
+    run_id = str(s0["run_id"])
+    manifest0 = s0["ai_batch_manifest"]
+    active_a = [
+        t for t in s0["ai_tasks"]
+        if t["task_id"] in set(manifest0["task_ids"]) and "；独立复核A：" in t["context"]
+    ]
+    assert len(active_a) >= 2
+    ta1, ta2 = active_a[0], active_a[1]
+    packet = packet_for_name(run_dir, manifest0, ta1["task_id"])
+
+    backup = tmp_path / "b128"
+    initialize(run_dir, "128K", "m", backup, run_id=run_id)
+    start_dispatch(run_dir, ta1["task_id"], packet, "W-start", backup, run_id=run_id)
+
+    r1 = {**_structured_ai_payload(ta1), "run_id": run_id, "batch_id": manifest0["task_batch_ids"][ta1["task_id"]]}
+    r2 = {**_structured_ai_payload(ta2), "run_id": run_id, "batch_id": manifest0["task_batch_ids"][ta2["task_id"]]}
+    result_path = _write_rows(tmp_path / "混合盲A.jsonl", [r1, r2])
+
+    host_root = tmp_path / "host_projects"
+    append_session_steps(host_root, "S-ONLY-1", [
+        ("Read", {"file_path": str(packet)}),
+        ("Write", {"file_path": str(result_path), "content": json.dumps(r1, ensure_ascii=False)}),
+    ])
+    windows = [
+        {"window_id": "W-OK1", "session_id": "S-ONLY-1", "project_name": "合成互盲项目", "task_ids": [ta1["task_id"]]},
+        {"window_id": "W-MISS2", "session_id": "S-NO-LOG-2", "project_name": "合成互盲项目", "task_ids": [ta2["task_id"]]},
+    ]
+    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
+        res = import_ai_results(run_dir, result_path, execution_windows=windows)
+
+    after = p._load_state(run_dir)
+    m_after = after["ai_batch_manifest"]
+    assert res.status == "AI 未完成"
+    assert after["stage"] == "waiting_ai"
+    assert ta1["task_id"] in _valid_ids(run_dir)
+    assert ta2["task_id"] not in _valid_ids(run_dir)
+    assert ta2["task_id"] not in set(after["ai_terminal_failure_ids"])
+    assert ta2["task_id"] not in set(after["ai_unverified_task_ids"])
+    assert after["ai_task_attempts"].get(ta2["task_id"], 0) == 0
+    assert m_after["generation"] == manifest0["generation"]
+    assert m_after["batch_id"] == manifest0["batch_id"]
+    assert tuple(m_after["active_files"]) == tuple(manifest0["active_files"])
+    assert ta2["task_id"] in set(m_after["task_ids"])
+    assert res.missing_count == len(after["ai_tasks"]) - 1
+    short = p.build_short_progress(after)
+    assert short["ai_unverified_count"] == 1
+    assert ta2["task_id"] in short["pending_task_ids"]
+    err2 = next(e for e in res.errors if e.get("task_id") == ta2["task_id"])
+    assert "会话" in str(err2["reason"]) and "原任务包" in (str(err2["reason"]) + str(err2["action"]))
+
+    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
+        res_repeat = import_ai_results(run_dir, result_path, execution_windows=windows)
+    after_repeat = p._load_state(run_dir)
+    assert res_repeat.status == "AI 未完成"
+    assert after_repeat["ai_task_attempts"] == after["ai_task_attempts"]
+    assert after_repeat["ai_batch_manifest"]["generation"] == manifest0["generation"]
+
+    append_session_steps(host_root, "S-OK-2", [
+        ("Read", {"file_path": str(packet)}),
+        ("Write", {"file_path": str(result_path), "content": result_path.read_text(encoding="utf-8-sig")}),
+    ])
+    win_ok2 = [{"window_id": "W-OK2", "session_id": "S-OK-2", "project_name": "合成互盲项目", "task_ids": [ta2["task_id"]]}]
+    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
+        res_fixed = import_ai_results(run_dir, result_path, execution_windows=win_ok2)
+    assert ta2["task_id"] in _valid_ids(run_dir), res_fixed.errors
+    assert p._load_state(run_dir)["ai_unverified_pending_task_ids"] == []
+
+    root_ins = tmp_path / "缺证128原流程"
+    root_ins.mkdir()
+    source_ins = write_ai_end_to_end_case(root_ins)
+    pre_ins = run_preflight(
+        [source_ins], ("1000000", "50000", "10000"), root_ins / "out", context_mode="128K",
+    )
+    confirm_cash_scope(pre_ins.run_dir, pre_ins.recommended_cash_decisions)
+    mark_dictionary_complete(pre_ins.run_dir)
+    run_classification(pre_ins.run_dir)
+    run2 = pre_ins.run_dir
+    state2_path = run2 / "计算留痕数据" / "运行状态.json"
+    s2 = p._load_state(run2)
+    run_id2 = str(s2["run_id"])
+    m2 = s2["ai_batch_manifest"]
+    ta_ins = next(
+        t for t in s2["ai_tasks"]
+        if t["task_id"] in set(m2["task_ids"]) and "；独立复核A：" in t["context"]
+    )
+    pkt2 = packet_for_name(run2, m2, ta_ins["task_id"])
+    backup2 = tmp_path / "b128_2"
+    initialize(run2, "128K", "m", backup2, run_id=run_id2)
+    start_dispatch(run2, ta_ins["task_id"], pkt2, "W-ins", backup2, run_id=run_id2)
+    ins_row = _structured_ai_payload(ta_ins)
+    ins_row["summary"] = {
+        "candidate_item_id": "", "candidate_item_ids": [], "quality": "invalid",
+        "basis_text": "", "classification_facts": [], "conflict": False,
+    }
+    ins_row["account_path"] = dict(ins_row["summary"])
+    ins_row["sources_independent"] = False
+    ins_row["run_id"] = run_id2
+    ins_row["batch_id"] = m2["task_batch_ids"][ta_ins["task_id"]]
+    ins_path = _write_rows(tmp_path / "真实缺证A.jsonl", [ins_row])
+    imported_ins = run_with_proof(run2, ins_path, [ins_row], work_dir=tmp_path)
+    assert ta_ins["task_id"] in _valid_ids(run2), imported_ins.errors
+    assert p._load_state(run2).get("ai_unverified_pending_task_ids", []) == []
+    assert state2_path.is_file()

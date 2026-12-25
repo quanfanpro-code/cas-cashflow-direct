@@ -177,3 +177,98 @@ def test_agent_original_journal_plan_is_accepted_only_when_cash_reconciles(tmp_p
     assert not after.get("component_structure_requests")
     assert after["component_structure_agent_plans"][request["voucher_key"]] == proposal
     assert sum(item["allocated_cent"] for item in after["source_allocations"]) == -1000
+
+
+def test_cleared_or_partial_structure_requests_block_formal_finalize_but_allow_recovery(tmp_path):
+    from cashflow_direct.cli import main as cli_main
+
+    run = start_run(tmp_path, additional_structure=True)
+    p.run_classification(run)
+    before = p._load_state(run)
+    original = list(before["component_structure_requests"])
+    assert len(original) >= 2
+    vouchers = [r["voucher_key"] for r in original]
+
+    # 模型清空待办并调用内部保存，JSON 与 SQLite 同时被写成空待办
+    cleared = dict(before)
+    cleared["component_structure_requests"] = []
+    p._save_state(run, cleared)
+    assert p._load_state(run).get("component_structure_requests") == []
+
+    with pytest.raises(RuntimeError, match="业务组成"):
+        p.finalize_run(run)
+
+    # 短状态提示被改动、真实结构待办与恢复来源，不自动改写用户待办
+    import io
+    from contextlib import redirect_stdout
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert cli_main(["status", "--run-dir", str(run)]) == 0
+    short = json.loads(buf.getvalue())
+    assert short["structure_todo_count"] >= 2
+    assert "结构" in short["next_step"] and ("恢复" in short["next_step"] or "改动" in short["next_step"])
+    assert "业务组成待确认.jsonl" in (short.get("structure_recovery_source", "") + short["next_step"])
+    assert p._load_state(run)["component_structure_requests"] == []
+
+    # 再手工补回残缺项（只剩 1 项且缺字段），JSON 与 SQLite 也不一致
+    state_path = run / "计算留痕数据" / "运行状态.json"
+    patched = json.loads(state_path.read_text(encoding="utf-8-sig"))
+    patched["component_structure_requests"] = [{"voucher_key": vouchers[0]}]
+    state_path.write_text(json.dumps(patched, ensure_ascii=False), encoding="utf-8-sig")
+    with pytest.raises(RuntimeError, match="业务组成"):
+        p.finalize_run(run)
+
+    # 正常确认不被阻止：确认前按原请求补齐缺失字段，且不覆盖未确认项
+    p.confirm_component_structure(run, {vouchers[0]: {"plan_id": original[0]["candidate_plans"][0]["plan_id"]}})
+    after = p._load_state(run)
+    assert after["component_structure_plan_selections"][vouchers[0]] == original[0]["candidate_plans"][0]["plan_id"]
+    remaining = after.get("component_structure_requests", [])
+    assert [r["voucher_key"] for r in remaining] == vouchers[1:]
+    assert remaining[0].get("candidate_plans")
+    assert "materiality_level" in remaining[0]
+
+
+def test_cleared_structure_requests_allow_diagnostic_export_and_keep_legal_confirm(tmp_path):
+    run = start_run(tmp_path)
+    p.run_classification(run)
+    before = p._load_state(run)
+    req = before["component_structure_requests"][0]
+    # 先做一次合法确认，再清空剩余待办：合法已确认不能被重新当作待办或覆盖
+    p.confirm_component_structure(run, {req["voucher_key"]: {"plan_id": req["candidate_plans"][0]["plan_id"]}})
+    confirmed_state = p._load_state(run)
+    assert not confirmed_state.get("component_structure_requests")
+    # 伪造清空一个本不该存在的待办记录再导出诊断：不阻止诊断导出，也不把已确认项塞回待办
+    forged = dict(confirmed_state)
+    forged["component_structure_requests"] = []
+    p._save_state(run, forged)
+    mark_dictionary_complete(run)
+    p.run_classification(run)
+    diagnostic = p.export_diagnostic_run(run)
+    assert diagnostic.workbook_path.is_file()
+    after = p._load_state(run)
+    assert after["component_structure_plan_selections"][req["voucher_key"]] == req["candidate_plans"][0]["plan_id"]
+    assert not after.get("component_structure_requests")
+
+
+def test_confirm_components_cli_accepts_file_inline_and_rejects_non_object(tmp_path):
+    from cashflow_direct.cli import main as cli_main
+
+    run = start_run(tmp_path)
+    p.run_classification(run)
+    request = p._load_state(run)["component_structure_requests"][0]
+    selection = {request["voucher_key"]: {"plan_id": request["candidate_plans"][0]["plan_id"]}}
+
+    # 非 JSON 对象拒绝
+    assert cli_main(["confirm-components", "--run-dir", str(run), "--decisions", "[1, 2]"]) == 1
+    # 内联 JSON 对象可用
+    assert cli_main(["confirm-components", "--run-dir", str(run), "--decisions", json.dumps(selection, ensure_ascii=False)]) == 0
+
+    second_dir = tmp_path / "second"
+    second_dir.mkdir()
+    run2 = start_run(second_dir)
+    p.run_classification(run2)
+    request2 = p._load_state(run2)["component_structure_requests"][0]
+    selection2 = {request2["voucher_key"]: {"plan_id": request2["candidate_plans"][0]["plan_id"]}}
+    decisions_file = tmp_path / "结构确认.json"
+    decisions_file.write_text(json.dumps(selection2, ensure_ascii=False), encoding="utf-8")
+    assert cli_main(["confirm-components", "--run-dir", str(run2), "--decisions", str(decisions_file)]) == 0

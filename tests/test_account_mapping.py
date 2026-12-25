@@ -131,6 +131,7 @@ def test_every_unknown_name_must_be_mapped_before_processing_can_continue() -> N
             pending,
             {"研发支出费": "研发支出", "客户自定义成本": "manual"},
             accounts,
+            source="user",
         )
 
 
@@ -140,10 +141,11 @@ def test_confirmed_mapping_can_be_corrected_before_downstream_processing() -> No
         build_account_mappings(("客户自定义成本",), accounts),
         {"客户自定义成本": "生产成本"},
         accounts,
+        source="user",
     )
 
     corrected = resolve_account_mappings(
-        confirmed, {"客户自定义成本": "管理费用"}, accounts
+        confirmed, {"客户自定义成本": "管理费用"}, accounts, source="user"
     )
 
     assert corrected[0].standard_level1 == "管理费用"
@@ -155,7 +157,7 @@ def test_user_can_confirm_preserving_an_unmapped_account_name() -> None:
     pending = build_account_mappings(("待摊费用_租金",), accounts)
 
     preserved = resolve_account_mappings(
-        pending, {"待摊费用": "待摊费用"}, accounts
+        pending, {"待摊费用": "待摊费用"}, accounts, source="user"
     )
 
     assert preserved[0].standard_level1 == "待摊费用"
@@ -212,7 +214,7 @@ def test_preflight_stops_at_account_mapping_and_persists_user_confirmation() -> 
         }
         assert set(pending) == {"客户自定义成本"}
 
-        result = confirm_account_mapping(preflight.run_dir, {"客户自定义成本": "生产成本"})
+        result = confirm_account_mapping(preflight.run_dir, {"客户自定义成本": "生产成本"}, source="user")
         assert result.status == "completed"
         state = json.loads(state_path.read_text(encoding="utf-8-sig"))
         quality = next(
@@ -227,7 +229,7 @@ def test_preflight_stops_at_account_mapping_and_persists_user_confirmation() -> 
 
         confirm_cash_scope(preflight.run_dir, state["recommended_cash_decisions"])
         with pytest.raises(RuntimeError, match="新建运行目录"):
-            confirm_account_mapping(preflight.run_dir, {"客户自定义成本": "管理费用"})
+            confirm_account_mapping(preflight.run_dir, {"客户自定义成本": "管理费用"}, source="user")
 
 
 def test_cash_scope_is_created_only_after_all_level1_mappings_are_confirmed() -> None:
@@ -250,7 +252,7 @@ def test_cash_scope_is_created_only_after_all_level1_mappings_are_confirmed() ->
         assert "cash_scope_proposal" not in state
         assert "recommended_cash_decisions" not in state
 
-        confirm_account_mapping(preflight.run_dir, {"客户银行款": "银行存款"})
+        confirm_account_mapping(preflight.run_dir, {"客户银行款": "银行存款"}, source="user")
         state = json.loads(state_path.read_text(encoding="utf-8-sig"))
         candidates = state["cash_scope_proposal"]["candidates"]
 
@@ -322,6 +324,7 @@ def test_cash_scope_keeps_subaccounts_distinct_after_level1_mapping_is_inherited
         build_account_mappings(("客户银行款_一般户", "客户银行款_保证金户"), baseline),
         {"客户银行款": "银行存款"},
         baseline,
+        source="user",
     )
     source = SourceLocator("F1", "序时账", 2, 2, "A2:H2")
     entries = (
@@ -367,6 +370,7 @@ def test_standardized_level1_recomputes_cash_side_in_both_directions() -> None:
             "客户银行款": "银行存款",
         },
         baseline,
+        source="user",
     )
     source = SourceLocator("F1", "序时账", 2, 2, "A2:H2")
     entries = (
@@ -408,6 +412,7 @@ def test_mapping_decisions_reject_detail_account_keys() -> None:
                 "客户银行款_一般户": "银行存款",
             },
             baseline,
+            source="user",
         )
 
 
@@ -426,3 +431,49 @@ def test_unconfirmed_mapping_cannot_enter_classification_routing() -> None:
 
     with pytest.raises(ValueError, match="一级科目映射未全部确认"):
         classify_all((component,), rules)
+
+
+def test_mapping_source_defaults_to_model_and_user_via_cli(tmp_path) -> None:
+    from cashflow_direct.cli import main as cli_main
+
+    accounts = load_standard_accounts(PROJECT_ROOT)
+    pending = build_account_mappings(("客户自定义成本_检验费", "待摊费用_租金"), accounts)
+    auto = resolve_account_mappings(pending, {"客户自定义成本": "生产成本", "待摊费用": "待摊费用"}, accounts)
+    by_name = {item.original_level1: item for item in auto}
+    assert by_name["客户自定义成本"].basis == "模型判断"
+    assert by_name["待摊费用"].basis == "模型判断保留原名"
+    with pytest.raises(ValueError, match="来源"):
+        resolve_account_mappings(pending, {"客户自定义成本": "生产成本"}, accounts, source="other")
+
+    # 规则自动唯一命中的来源保持原依据
+    rule_auto = resolve_account_mappings(
+        build_account_mappings(("银行存款_一般户",), accounts), {}, accounts
+    )
+    assert rule_auto[0].basis in {"标准名称唯一命中", "别名唯一命中"}
+
+    def make_run(name: str) -> Path:
+        source = tmp_path / f"{name}.xlsx"
+        wb = Workbook()
+        ws = wb.active
+        ws.append(["日期", "凭证号", "摘要", "科目", "借方", "贷方"])
+        ws.append(["2026-01-01", "记-1", "付款", "银行存款_一般户", None, 100])
+        ws.append(["2026-01-01", "记-1", "付款", "客户自定义成本_检验费", 100, None])
+        wb.save(source)
+        wb.close()
+        return run_preflight((source,), (2_200_000, 1_100_000, 55_000), tmp_path / f"{name}_out").run_dir
+
+    run_model = make_run("model")
+    decisions = json.dumps({"客户自定义成本": "生产成本"}, ensure_ascii=False)
+    assert cli_main(["confirm-account-mapping", "--run-dir", str(run_model), "--decisions", decisions]) == 0
+    rec = next(i for i in json.loads((run_model / "计算留痕数据" / "运行状态.json").read_text(encoding="utf-8-sig"))["account_mapping_records"] if i["original_level1"] == "客户自定义成本")
+    assert rec["basis"] == "模型判断"
+
+    run_user = make_run("user")
+    assert cli_main(["confirm-account-mapping", "--run-dir", str(run_user), "--decisions", decisions, "--source", "user"]) == 0
+    rec_user = next(i for i in json.loads((run_user / "计算留痕数据" / "运行状态.json").read_text(encoding="utf-8-sig"))["account_mapping_records"] if i["original_level1"] == "客户自定义成本")
+    assert rec_user["basis"] == "用户确认"
+    # 非法来源参数被 argparse 拒绝
+    from cashflow_direct.cli import build_parser
+
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(["confirm-account-mapping", "--run-dir", "x", "--decisions", "{}", "--source", "other"])

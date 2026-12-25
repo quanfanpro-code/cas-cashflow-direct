@@ -803,3 +803,172 @@ def test_summary_needed_to_split_two_cash_batches_keeps_path_dependency():
     assert not result.structure_requests
     assert len(result.components) == 2
     assert all("path_depends_on_summary" in c.anomalies for c in result.components)
+
+
+def test_mutual_unique_line_pairing_handles_mixed_sign_reversal_and_reentry() -> None:
+    # 异名业务凭证：同摘要同科目正负行（冲回/重记）与现金逐行互指等额相反，
+    # 另有独立费用和明确非现金组。
+    rows = (
+        replace(entry(1, "管理费用_办公费", 100, "调整结算"), counterpart_name="银行存款"),
+        replace(entry(2, "管理费用_办公费", -100, "调整结算"), counterpart_name="银行存款"),
+        replace(entry(3, "应收账款_甲", 200, "调整结算"), counterpart_name="银行存款"),
+        replace(entry(4, "银行存款_乙", -200, "调整结算"), counterpart_name="应收账款_甲"),
+        replace(entry(5, "银行存款_甲", -100, "调整结算"), counterpart_name="管理费用_办公费"),
+        replace(entry(6, "银行存款_丙", 100, "调整结算"), counterpart_name="管理费用_办公费"),
+        replace(entry(7, "管理费用_服务费", 500, "独立咨询费"), counterpart_name="银行存款"),
+        replace(entry(8, "银行存款_丁", -500, "报销服务费"), counterpart_name="管理费用"),
+        replace(entry(9, "固定资产_设备", 150, "设备抵账"), counterpart_name="应付账款"),
+        replace(entry(10, "应付账款_设备", -150, "设备抵账"), counterpart_name="固定资产"),
+    )
+
+    result = build(rows)
+
+    # 原结构待办保留（不自动放行、不新增候选方案），新配对只作为可确认的建议附带。
+    assert len(result.structure_requests) == 1
+    request = result.structure_requests[0]
+    assert request.voucher_key == "V-STRUCT"
+    assert request.candidate_plans == ()
+    assert request.candidate_entry_id_combinations == ()
+    assert request.suggested_agent_plan is not None
+    assert "建议" in request.reason
+
+    from cashflow_direct.component_structure import plan_from_agent_proposal
+    from cashflow_direct.components import _COMPONENT_POLICY
+
+    cash_ids = tuple(r.entry_id for r in rows if r.account_name.startswith("银行存款"))
+    payload = asdict(request)
+    proposed_plan = plan_from_agent_proposal(rows, cash_ids, payload["suggested_agent_plan"])
+    assert not proposed_plan.unresolved_entry_ids
+    assert not proposed_plan.pending_cash_shares
+    assert not validate_structure_plan(proposed_plan, rows, cash_ids)
+
+    confirmed = build(
+        rows, structure_agent_plans={request.voucher_key: payload["suggested_agent_plan"]}
+    )
+    assert not confirmed.structure_requests
+    assert sorted(c.cash_delta_cent for c in confirmed.components) == sorted([-100, -200, 100, -500])
+    assert sum(c.cash_delta_cent for c in confirmed.components) == -700
+    expected_cash = {r.entry_id: r.debit_cent - r.credit_cent for r in rows if r.entry_id in set(cash_ids)}
+    allocated_cash = {
+        entry_id: sum(a.allocated_cent for a in confirmed.source_allocations if a.entry_id == entry_id)
+        for entry_id in cash_ids
+    }
+    assert allocated_cash == expected_cash
+    excluded = {
+        i for p in confirmed.structure_plans for g in p.noncash_groups for i in g.entry_ids
+    }
+    assert {i for i in excluded if i in {"E9", "E10"}} == {"E9", "E10"}
+
+    for use_summary in (True, False):
+        search = resolve_voucher_structure(
+            rows, cash_ids, _COMPONENT_POLICY["relations"], use_summary=use_summary,
+        )
+        # 沿用原方法未闭合的 plan 与 candidates，建议单独给出。
+        assert search.plan.unresolved_entry_ids or search.plan.pending_cash_shares
+        assert search.candidates == ()
+        assert search.suggested_agent_plan is not None
+        reparsed = plan_from_agent_proposal(rows, cash_ids, search.suggested_agent_plan)
+        assert not validate_structure_plan(reparsed, rows, cash_ids)
+
+
+def test_mutual_line_pairing_suggestion_guards_account_group_limit_and_cash() -> None:
+    from cashflow_direct.components import _COMPONENT_POLICY
+
+    policy = _COMPONENT_POLICY["relations"]
+    # 同科目但摘要（业务组）不同的一正一负，不得仅按正负互配建议。
+    diff_group = (
+        replace(entry(1, "管理费用_办公费", 100, "甲批结算"), counterpart_name="银行存款"),
+        replace(entry(2, "管理费用_办公费", -100, "乙批冲回"), counterpart_name="银行存款"),
+        replace(entry(3, "银行存款_甲", -100, "甲批付款"), counterpart_name="管理费用_办公费"),
+        replace(entry(4, "银行存款_乙", 100, "乙批退回"), counterpart_name="管理费用_办公费"),
+    )
+    search = resolve_voucher_structure(diff_group, ("E3", "E4"), policy)
+    assert search.suggested_agent_plan is None
+
+    # 剩余非现金无剩余现金可配时不得抛 ValueError，也不给建议。
+    no_cash_left = (
+        replace(entry(1, "管理费用_办公费", 100, "费用调整"), counterpart_name="银行存款"),
+        replace(entry(2, "管理费用_办公费", -50, "费用调整"), counterpart_name="其他应收款_丙"),
+        replace(entry(3, "银行存款_甲", -100, "费用调整"), counterpart_name="管理费用_办公费"),
+    )
+    leftover = resolve_voucher_structure(no_cash_left, ("E3",), policy)
+    assert leftover.suggested_agent_plan is None
+    assert leftover.plan.unresolved_entry_ids or leftover.plan.pending_cash_shares
+
+    # 超过行数上限或原搜索超上限未完成时不再搜索建议。
+    over_rows = (
+        replace(entry(1, "管理费用_办公费", 100, "调整结算"), counterpart_name="银行存款"),
+        replace(entry(2, "管理费用_办公费", -100, "调整结算"), counterpart_name="银行存款"),
+        replace(entry(3, "银行存款_甲", -100, "调整结算"), counterpart_name="管理费用_办公费"),
+        replace(entry(4, "银行存款_乙", 100, "调整结算"), counterpart_name="管理费用_办公费"),
+    )
+    limited = resolve_voucher_structure(
+        over_rows, ("E3", "E4"), {**policy, "max_relation_rows": 1}
+    )
+    assert limited.suggested_agent_plan is None
+
+
+
+def test_mutual_line_pairing_rejects_non_reciprocal_and_ambiguous_amounts() -> None:
+    from cashflow_direct.components import _COMPONENT_POLICY
+
+    policy = _COMPONENT_POLICY["relations"]
+    # 同额但不互指的非现金行不得仅按金额抵消配对。
+    non_mutual = (
+        replace(entry(1, "管理费用_甲", 100, "业务甲"), counterpart_name="应付账款_甲"),
+        replace(entry(2, "其他应收款_乙", -100, "业务乙"), counterpart_name="预付账款_乙"),
+        replace(entry(3, "管理费用_丙", 300, "业务丙"), counterpart_name="银行存款"),
+        replace(entry(4, "银行存款_甲", -300, "业务丙"), counterpart_name="管理费用_丙"),
+    )
+    search = resolve_voucher_structure(non_mutual, ("E4",), policy)
+    paired_ids = {
+        frozenset(g.entry_ids)
+        for g in search.plan.noncash_groups
+        if len(g.entry_ids) == 2 and set(g.entry_ids) == {"E1", "E2"}
+    }
+    assert not paired_ids
+
+    # 一笔非现金同时对应两笔等额互指现金时，双向不唯一不得猜配充数。
+    ambiguous = (
+        replace(entry(1, "应收账款_甲", 100, "往来结算"), counterpart_name="银行存款"),
+        replace(entry(2, "应收账款_甲", -100, "往来结算"), counterpart_name="银行存款"),
+        replace(entry(3, "银行存款_甲", -100, "往来结算"), counterpart_name="应收账款"),
+        replace(entry(4, "银行存款_乙", -100, "往来结算"), counterpart_name="应收账款"),
+        replace(entry(5, "银行存款_丙", 200, "往来结算"), counterpart_name="应收账款"),
+    )
+    ambiguous_search = resolve_voucher_structure(ambiguous, ("E3", "E4", "E5"), policy)
+    assert ambiguous_search.plan.unresolved_entry_ids or ambiguous_search.plan.pending_cash_shares
+
+
+def test_agent_proposal_omission_error_lists_original_rows_and_amounts() -> None:
+    from cashflow_direct.component_structure import plan_from_agent_proposal
+
+    rows = (
+        replace(entry(1, "管理费用_差旅费", 200, "报销差旅"), counterpart_name="银行存款"),
+        replace(entry(2, "银行存款_结算户", -200, "报销差旅"), counterpart_name="管理费用"),
+        replace(entry(3, "管理费用_办公费", 300, "购买办公用品"), counterpart_name="银行存款"),
+        replace(entry(4, "银行存款_结算户", -300, "购买办公用品"), counterpart_name="管理费用"),
+    )
+    proposal = {
+        "business_groups": [
+            {
+                "main_entry_ids": ["E1"],
+                "settlement_entry_ids": [],
+                "cash_shares": [{"entry_id": "E2", "amount_cent": -200}],
+            }
+        ],
+        "noncash_groups": [],
+    }
+
+    with pytest.raises(ValueError) as exc_info:
+        plan_from_agent_proposal(rows, ("E2", "E4"), proposal)
+
+    message = str(exc_info.value)
+    assert not message.endswith("：")
+    for row in (rows[2], rows[3]):
+        assert row.entry_id in message
+        assert row.account_name in message
+    # 原金额、分配、差额均明确给出（E3 原金额 300、分配 0、差额 300；E4 同理 -300）。
+    assert "300" in message and "-300" in message
+    assert "原金额" in message and "分配" in message and "差额" in message
+    assert "遗漏" in message or "错配" in message

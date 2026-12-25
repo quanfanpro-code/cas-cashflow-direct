@@ -179,7 +179,11 @@ def resolve_account_mappings(
     records: Sequence[AccountMappingRecord],
     decisions: Mapping[str, str],
     baseline: Sequence[StandardAccount],
+    *,
+    source: str = "model",
 ) -> tuple[AccountMappingRecord, ...]:
+    if source not in {"user", "model"}:
+        raise ValueError(f"不支持的科目映射确认来源：{source}（仅支持 user 或 model）")
     original_level1_names = {record.original_level1 for record in records}
     unexpected = sorted(set(decisions) - original_level1_names)
     if unexpected:
@@ -203,6 +207,10 @@ def resolve_account_mappings(
         keep_original = choice == record.original_level1
         if choice not in standard_names and not keep_original:
             raise ValueError(f"不是201条基线中的标准一级科目：{choice}")
+        if source == "user":
+            basis = "用户确认保留原名" if keep_original else "用户确认"
+        else:
+            basis = "模型判断保留原名" if keep_original else "模型判断"
         resolved.append(
             replace(
                 record,
@@ -211,7 +219,7 @@ def resolve_account_mappings(
                 candidate_standard_names=tuple(
                     dict.fromkeys((*record.candidate_standard_names, choice))
                 ),
-                basis="用户确认保留原名" if keep_original else "用户确认",
+                basis=basis,
             )
         )
     return tuple(resolved)

@@ -529,15 +529,28 @@ def _is_known_business_code(content: str) -> bool:
     )
 
 
+def _strip_direction_prefix(text: str) -> str:
+    return re.sub(r"^(?:收到|收取|支付|付出|收|付)+", "", text)
+
+
 def _substantive_facts(
     facts: Sequence[str],
     basis_text: str,
     candidate_item_ids: Sequence[str] = (),
     *,
     open_source: bool = False,
+    strict_open: bool = False,
 ) -> tuple[str, ...]:
     """实质事实内容：非开放来源只认可受控标签下的已知业务代码或与本侧依据重合的事实，开放来源保留弱限分复核。"""
     basis_norm = _normalized_basis_text(basis_text).lower()
+    check_open_copy = open_source and strict_open
+    basis_stripped = _strip_direction_prefix(basis_norm) if check_open_copy else ""
+    segments = (
+        [seg for seg in re.split(r"[/_\\>|：:]+|\s+[-－—–]\s+", basis_text) if seg.strip()]
+        if check_open_copy
+        else []
+    )
+    leaf_norm = _normalized_basis_text(segments[-1]).lower() if segments else ""
     candidate_norms = {
         _normalized_basis_text(value).lower() for value in candidate_item_ids
     }
@@ -567,6 +580,16 @@ def _substantive_facts(
         )
         if open_source:
             if not sep and (norm == basis_norm or not overlaps_basis):
+                continue
+            # 调查范围里的照抄原文、去收付前缀照抄、原文开头截短照抄或路径末级照抄不算实质事实。
+            if check_open_copy and (
+                norm == basis_norm
+                or (bool(basis_stripped) and _strip_direction_prefix(norm) == basis_stripped)
+                or (bool(basis_norm) and basis_norm.startswith(norm))
+                or (bool(basis_stripped) and bool(_strip_direction_prefix(norm))
+                    and basis_stripped.startswith(_strip_direction_prefix(norm)))
+                or (bool(leaf_norm) and norm == leaf_norm)
+            ):
                 continue
         else:
             if sep and tag_key not in _CONTROLLED_FACT_TAGS:
@@ -781,7 +804,10 @@ def validate_structured_ai_results(
             and isinstance(reviewed_at, str)
             and valid_reviewed_at
             and isinstance(prior_difference, str)
-            and bool(prior_difference.strip())
+            and (
+                expected_round in {"single", "A", "B", "C"}
+                or bool(prior_difference.strip())
+            )
             and (
                 expected_round != "second"
                 or _second_review_difference_is_substantive(prior_difference)
@@ -796,7 +822,7 @@ def validate_structured_ai_results(
             )
         if is_valid and summary.candidate_item_ids and account.candidate_item_ids:
             if not set(summary.candidate_item_ids).intersection(account.candidate_item_ids):
-                is_valid = summary.conflict or account.conflict
+                is_valid = summary.conflict or account.conflict or business_conflict
         if not is_valid:
             invalid.add(task_id)
             continue
@@ -1034,7 +1060,7 @@ def explain_structured_ai_failure(
             or summary_sub == account_sub
         ):
             add("top", "两侧交叉", "sources_independent", "声明独立但存在无效证据、无实质事实或去标签后两侧实质内容相同", "补充两侧各自不同的实质事实或改为sources_independent=false；无效证据不要声明独立")
-        if summary.candidate_item_ids and account.candidate_item_ids and not set(summary.candidate_item_ids).intersection(account.candidate_item_ids) and not (summary.conflict or account.conflict):
+        if summary.candidate_item_ids and account.candidate_item_ids and not set(summary.candidate_item_ids).intersection(account.candidate_item_ids) and not (summary.conflict or account.conflict or payload.get("business_conflict") is True):
             add("top", "两侧交叉", "business_conflict", "两侧候选无交集但未标记冲突", "核实候选差异；确属冲突则将对应conflict或business_conflict如实标记")
     if not issues:
         add("top", "整体", "reviewed_at", "结构字段未全部通过（检查reviewed_at时区、note_ids、alternative_item_ids或理由长度）", "核对reviewed_at带时区ISO格式、note_ids在任务中出现、alternative_item_ids不越界")
@@ -1085,7 +1111,7 @@ def _effective_source_quality(
     return quality
 
 
-def recalculate_ai_evidence(result: StructuredAIResult):
+def recalculate_ai_evidence(result: StructuredAIResult, *, strict_open: bool = False):
     summary_quality = _effective_source_quality(
         result.summary.quality,
         result.summary.basis_text,
@@ -1103,12 +1129,14 @@ def recalculate_ai_evidence(result: StructuredAIResult):
         result.summary.basis_text,
         result.summary.candidate_item_ids,
         open_source=EvidenceSource.SUMMARY.value in result.open_candidate_sources,
+        strict_open=strict_open,
     )
     account_facts = _substantive_facts(
         result.account_path.classification_facts,
         result.account_path.basis_text,
         result.account_path.candidate_item_ids,
         open_source=EvidenceSource.ACCOUNT_PATH.value in result.open_candidate_sources,
+        strict_open=strict_open,
     )
     summary = EvidenceSourceAssessment(
         EvidenceSource.SUMMARY,
@@ -1201,17 +1229,20 @@ def _apply_ai_outcome(
     else:
         summary_open = EvidenceSource.SUMMARY.value in selected_result.open_candidate_sources
         account_open = EvidenceSource.ACCOUNT_PATH.value in selected_result.open_candidate_sources
+        strict_open = review_policy == "blank_low_single"
         summary_facts = _substantive_facts(
             selected_result.summary.classification_facts,
             selected_result.summary.basis_text,
             selected_result.summary.candidate_item_ids,
             open_source=summary_open,
+            strict_open=strict_open,
         )
         account_facts = _substantive_facts(
             selected_result.account_path.classification_facts,
             selected_result.account_path.basis_text,
             selected_result.account_path.candidate_item_ids,
             open_source=account_open,
+            strict_open=strict_open,
         )
         summary_q = (
             _effective_source_quality(
@@ -1339,36 +1370,6 @@ def resolve_structured_ai_results(
             if task.task_id in result_by_task
         ]
         action_kind = DecisionAction(decision.decision_action)
-        if action_kind in {
-            DecisionAction.DOUBLE_AI_REVIEW,
-            DecisionAction.AI_DOUBLE_FOLLOWUP_REVIEW,
-        }:
-            tagged_tasks = [
-                task
-                for task in component_tasks
-                if "独立复核A" in task.context or "独立复核B" in task.context
-            ]
-            tagged_results = [
-                result for result in component_results if result.review_round in {"A", "B"}
-            ]
-            component_tasks = tagged_tasks or component_tasks[-2:]
-            component_results = tagged_results or component_results[-2:]
-        elif action_kind is DecisionAction.AI_THIRD_REVIEW:
-            tagged_tasks = [
-                task
-                for task in component_tasks
-                if any(f"独立复核{slot}" in task.context for slot in ("A", "B", "C"))
-            ]
-            tagged_results = [
-                result
-                for result in component_results
-                if result.review_round in {"A", "B", "C"}
-            ]
-            component_tasks = tagged_tasks or component_tasks[-3:]
-            component_results = tagged_results or component_results[-3:]
-        component_failed_ids = {
-            task.task_id for task in component_tasks if task.task_id in failed_task_ids
-        }
         required_count = (
             3
             if action_kind is DecisionAction.AI_THIRD_REVIEW
@@ -1380,6 +1381,27 @@ def resolve_structured_ai_results(
             }
             else 1
         )
+        if required_count > 1:
+            slots = ("A", "B", "C") if required_count == 3 else ("A", "B")
+            tagged_tasks = [
+                task
+                for task in component_tasks
+                if any(f"独立复核{slot}" in task.context for slot in slots)
+            ]
+            # 优先取末尾带互盲标签的当前任务，无标签则取末尾所需任务，只按选中任务 task_id 取答案。
+            component_tasks = (
+                tagged_tasks[-required_count:]
+                if tagged_tasks
+                else component_tasks[-required_count:]
+            )
+            component_results = [
+                result_by_task[task.task_id]
+                for task in component_tasks
+                if task.task_id in result_by_task
+            ]
+        component_failed_ids = {
+            task.task_id for task in component_tasks if task.task_id in failed_task_ids
+        }
         if len(component_tasks) != required_count or (
             len(component_results) + len(component_failed_ids) != required_count
         ):
@@ -1391,7 +1413,25 @@ def resolve_structured_ai_results(
                 _with_verified_account_path(result, verified, decision.business_conflict)
                 for result in component_results
             ]
-        assessments = [recalculate_ai_evidence(result) for result in component_results]
+        try:
+            materiality = MaterialityLevel(decision.materiality_level)
+        except ValueError as error:
+            raise ValueError(
+                f"AI复核决定缺少有效重要性层级：{decision.component_id}"
+            ) from error
+        original_state = OriginalItemState(decision.original_item_state)
+        has_valid_original = bool(decision.original_standard_item_id) and original_state in {
+            OriginalItemState.AGREES,
+            OriginalItemState.CONFLICTS,
+            OriginalItemState.PENDING_COMPARISON,
+        }
+        review_policy = _review_policy(decision, materiality, has_valid_original)
+        assessments = [
+            recalculate_ai_evidence(
+                result, strict_open=review_policy == "blank_low_single"
+            )
+            for result in component_results
+        ]
         candidate_ids = {
             assessment.candidate_item_id for assessment in assessments
         }
@@ -1426,20 +1466,6 @@ def resolve_structured_ai_results(
                     pair[1].task_id,
                 ),
             )
-
-        try:
-            materiality = MaterialityLevel(decision.materiality_level)
-        except ValueError as error:
-            raise ValueError(
-                f"AI复核决定缺少有效重要性层级：{decision.component_id}"
-            ) from error
-        original_state = OriginalItemState(decision.original_item_state)
-        has_valid_original = bool(decision.original_standard_item_id) and original_state in {
-            OriginalItemState.AGREES,
-            OriginalItemState.CONFLICTS,
-            OriginalItemState.PENDING_COMPARISON,
-        }
-        review_policy = _review_policy(decision, materiality, has_valid_original)
         valid_votes = [
             (assessment, result)
             for assessment, result in zip(assessments, component_results)
