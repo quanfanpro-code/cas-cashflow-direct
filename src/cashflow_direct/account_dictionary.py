@@ -407,10 +407,22 @@ def analyze_account_path(
     semantic = "；".join(
         dict.fromkeys(str(rule.get("semantic", "")) for rule in matches if rule.get("semantic"))
     )
-    concept_basis = "、".join(
-        f"第{item.level_index + 1}层“{item.source_text}”={item.concept}（{item.source}）"
-        for item in concepts
-    )
+    source_labels = {
+        "direct": "直接识别",
+        "neutral": "中性限定",
+        "parent_inheritance": "父层继承",
+        "agent": "模型补充",
+    }
+    concept_parts = []
+    for item in concepts:
+        label = source_labels.get(item.source, item.source)
+        if item.source_text == item.node_text:
+            concept_parts.append(f"第{item.level_index + 1}层“{item.node_text}”={item.concept}（{label}）")
+        else:
+            concept_parts.append(
+                f"第{item.level_index + 1}层“{item.node_text}”局部命中“{item.source_text}”={item.concept}（{label}）"
+            )
+    concept_basis = "、".join(concept_parts)
     rule_basis = "、".join(matched_rule_ids) or "未形成完整路径规则"
     relation_basis = "、".join(
         f"第{item.parent_level_index + 1}层→第{item.child_level_index + 1}层={item.relation}"

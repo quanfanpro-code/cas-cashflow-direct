@@ -794,6 +794,39 @@ def build_short_progress(state: Mapping[str, object], run_dir: Path | None = Non
     if audit["tampered"]:
         priority_hints.append(_structure_tamper_message(audit) + f"（当前阶段：{stage or '未知'}）")
 
+    is_128k = state.get("context_mode") == "128K"
+    scheduler_active: Mapping[str, object] | None = None
+    active_packet_name = ""
+    active_pids: list[str] = []
+    active_remaining = 0
+    if is_128k and run_dir is not None:
+        sched_path = _trace_dir(run_dir) / "上下文调度状态.json"
+        if sched_path.is_file():
+            try:
+                sched_data = json.loads(sched_path.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                sched_data = {}
+            raw_active = sched_data.get("active_dispatch") if isinstance(sched_data, Mapping) else None
+            if isinstance(raw_active, Mapping):
+                scheduler_active = raw_active
+    if scheduler_active is not None:
+        active_packet_name = Path(str(scheduler_active.get("packet_path") or "")).name
+        raw_pids = scheduler_active.get("packet_task_ids")
+        active_pids = [str(v) for v in raw_pids] if isinstance(raw_pids, (list, tuple)) else []
+        if active_packet_name.startswith("科目语义待判断_") and isinstance(state.get("account_dictionary"), Mapping):
+            acc_ids = {str(v.get("task_id")) for v in state["account_dictionary"].get("valid_results", ()) if isinstance(v, Mapping)}
+            active_remaining = sum(1 for v in active_pids if v not in acc_ids)
+        elif active_packet_name.startswith("摘要语义待判断_") and isinstance(state.get("summary_semantics"), Mapping):
+            sum_sec = state["summary_semantics"]
+            done_summaries = {str(r.get("summary")) for r in sum_sec.get("results", ()) if isinstance(r, Mapping) and r.get("status") in ("agent_complete", "agent_insufficient")}
+            acc_ids = {str(t.get("task_id")) for t in sum_sec.get("tasks", ()) if isinstance(t, Mapping) and str(t.get("summary", "")) in done_summaries}
+            active_remaining = sum(1 for v in active_pids if v not in acc_ids)
+        else:
+            active_remaining = sum(1 for v in active_pids if v not in closed_ids)
+        summary["active_packet_name"] = active_packet_name
+    elif summary.get("active_batch_files"):
+        summary["active_packet_name"] = str(summary["active_batch_files"][0])
+
     if stage in {"waiting_mapping", "preflight"} and (mapping_items or stage == "waiting_mapping"):
         stage_hint = mapping_hint
     elif stage == "waiting_account_mapping":
@@ -811,17 +844,47 @@ def build_short_progress(state: Mapping[str, object], run_dir: Path | None = Non
             stage_hint = missing_cash_note + "，补齐后执行 classify"
         else:
             stage_hint = "执行 classify 进行自动分类"
-    elif stage == "waiting_dictionary":
-        missing_count = len(state.get("account_dictionary", {}).get("missing_ids", ())) if isinstance(state.get("account_dictionary"), Mapping) else 0
-        stage_hint = f"科目语义待办 {missing_count} 项：完成后执行 import-dictionary，再执行 classify 继续分类"
-    elif stage == "waiting_summary_semantics":
-        stage_hint = "摘要语义待办：完成后执行 import-summary，再执行 classify 继续分类"
+    elif stage in {"waiting_dictionary", "waiting_summary_semantics"}:
+        is_dict = stage == "waiting_dictionary"
+        sec_key = "account_dictionary" if is_dict else "summary_semantics"
+        label = "科目" if is_dict else "摘要"
+        import_cmd = "import-dictionary" if is_dict else "import-summary"
+        sec = state.get(sec_key) if isinstance(state.get(sec_key), Mapping) else {}
+        missing_count = len(sec.get("missing_ids", ()))
+        if not is_128k:
+            stage_hint = (
+                f"科目语义待办 {missing_count} 项：完成后执行 import-dictionary，再执行 classify 继续分类"
+                if is_dict else "摘要语义待办：完成后执行 import-summary，再执行 classify 继续分类"
+            )
+        else:
+            total_sem = len(sec.get("tasks", ()))
+            received_sem = max(0, total_sem - missing_count)
+            progress_text = f"{label}语义共 {total_sem} 项、已收 {received_sem} 项、尚缺 {missing_count} 项"
+            if scheduler_active is not None:
+                if not active_pids or active_remaining > 0:
+                    stage_hint = f"{progress_text}；当前活动包 {active_packet_name} 未收齐，只补当前包缺项并经 {import_cmd} 提交接收，勿重开新包"
+                else:
+                    stage_hint = f"{progress_text}；当前活动包 {active_packet_name} 已收齐，可执行调度“完成”登记或用调度“开始”进入下一包"
+            elif missing_count:
+                stage_hint = f"{progress_text}：用串行上下文调度.py 开始（不传 --task-id 和 --packet 自动选取当前未完成包）处理原包，写新结果文件后执行 {import_cmd}，全部完成后 classify"
+            else:
+                stage_hint = f"{label}语义已全部接收：执行 classify 继续分类"
     elif stage == "summary_semantics_completed":
         stage_hint = "执行 classify 继续分类（若仍有未决摘要先补齐并 import-summary）"
     elif stage == "waiting_component_structure_ai":
         stage_hint = "处理业务组成AI请求并执行 import-component-ai"
     elif stage == "waiting_component_structure_confirmation":
         stage_hint = "执行 confirm-components 确认业务组成结构待办（JSON 对象）"
+    elif stage == "waiting_ai" and is_128k:
+        if scheduler_active is not None:
+            if not active_pids or active_remaining > 0:
+                stage_hint = f"当前活动包 {active_packet_name} 尚有 {active_remaining} 项未接收：只补当前包缺项并执行 import-ai，接收后再登记完成或开始下一包，不要重开新包"
+            else:
+                stage_hint = f"当前活动包 {active_packet_name} 已收齐：可执行调度“完成”登记，或用调度“开始”进入下一包"
+        elif ai_todo_ids:
+            stage_hint = "当前放行AI包有未完成任务：用串行上下文调度.py 开始（不传 --task-id 和 --packet 自动选取当前未完成包）执行，写新结果文件后执行 import-ai"
+        else:
+            stage_hint = f"按当前有效批次 {summary.get('active_batch_id', '')} 剩余项执行 import-ai，或执行 status 核对是否可进入下一步"
     elif stage == "waiting_ai":
         stage_hint = (
             f"仅派发当前放行批次 {summary.get('active_batch_id', '')} 并提交结果后执行 import-ai"
@@ -2893,6 +2956,39 @@ def _account_dictionary_coverage(
     }
 
 
+def _same_side_originals_by_standard(
+    entries: Sequence[NormalizedEntry],
+    standard_paths: set[str],
+) -> dict[str, list[str]]:
+    result: dict[str, list[str]] = {}
+    for entry in entries:
+        for name, original in (
+            (entry.account_name, entry.original_account_name),
+            (entry.counterpart_name, entry.original_counterpart_name),
+        ):
+            if name not in standard_paths:
+                continue
+            raw = original or name
+            if not raw:
+                continue
+            bucket = result.setdefault(name, [])
+            if raw not in bucket:
+                bucket.append(raw)
+    return result
+
+
+def _component_path_pairs(
+    component: CashflowComponent,
+    voucher_entries: Sequence[NormalizedEntry],
+) -> tuple[tuple[str, str], ...]:
+    originals = _same_side_originals_by_standard(voucher_entries, set(component.counterpart_accounts))
+    return tuple(
+        (raw, standard)
+        for standard in component.counterpart_accounts
+        for raw in (originals.get(standard) or [standard])
+    )
+
+
 def scan_accounts(run_dir: Path) -> dict[str, object]:
     """扫描本次运行全部完整对方科目路径，生成一般及企业专属语义任务。"""
     state = _load_state(run_dir)
@@ -2915,12 +3011,7 @@ def scan_accounts(run_dir: Path) -> dict[str, object]:
         )
     )
     state["semantic_account_paths"] = list(all_paths)
-    effective_names: list[tuple[NormalizedEntry, str]] = []
-    for entry in entries:
-        if entry.counterpart_name in all_paths:
-            effective_names.append((entry, entry.counterpart_name))
-        if entry.account_name in all_paths:
-            effective_names.append((entry, entry.account_name))
+    originals_by_standard = _same_side_originals_by_standard(entries, set(all_paths))
     rules = load_account_semantic_rules(PROJECT_ROOT)
     analyses = tuple(analyze_account_path(path, rules) for path in all_paths)
     valid: list[dict[str, object]] = []
@@ -2932,17 +3023,7 @@ def scan_accounts(run_dir: Path) -> dict[str, object]:
     for result in analyses:
         account_path = result.account
         levels = split_account_levels(account_path)
-        original_paths = tuple(
-            dict.fromkeys(
-                (
-                    entry.original_counterpart_name
-                    or entry.original_account_name
-                    or name
-                )
-                for entry, name in effective_names
-                if account_path == name
-            )
-        )
+        original_paths = tuple(originals_by_standard.get(account_path, ())) or (account_path,)
         metadata = {
             "original_path": account_path,
             "standard_level1": levels[0] if levels else "",
@@ -4198,9 +4279,10 @@ def run_classification(run_dir: Path) -> ClassificationStageResult:
             component,
             original_counterpart_accounts=tuple(
                 dict.fromkeys(
-                    entry.original_account_name or entry.account_name
-                    for entry in entries_by_voucher.get(component.voucher_key, ())
-                    if entry.account_name in component.counterpart_accounts
+                    raw
+                    for raw, _ in _component_path_pairs(
+                        component, entries_by_voucher.get(component.voucher_key, ())
+                    )
                 )
             ),
             account_mapping_status="confirmed",
@@ -6491,15 +6573,16 @@ def finalize_run(run_dir: Path, *, diagnostic_only: bool = False) -> FinalizeRes
         str(item.get("original_level1", "")): item
         for item in state.get("account_mapping_records", ())
     }
+    standardized_by_voucher: dict[str, list[NormalizedEntry]] = {}
+    for entry in _standardized_entries_from_state(state):
+        standardized_by_voucher.setdefault(entry.voucher_key, []).append(entry)
     counterpart_paths = tuple(
         sorted(
             {
                 (raw, standardized, component.account_mapping_status)
                 for component in components
-                for raw, standardized in zip(
-                    component.original_counterpart_accounts
-                    or component.counterpart_accounts,
-                    component.counterpart_accounts,
+                for raw, standardized in _component_path_pairs(
+                    component, standardized_by_voucher.get(component.voucher_key, ())
                 )
                 if raw.strip()
             }

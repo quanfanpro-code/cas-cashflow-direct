@@ -18,6 +18,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+_SRC_DIR = str(PROJECT_ROOT / "src")
+if _SRC_DIR not in sys.path:
+    sys.path.insert(0, _SRC_DIR)
+
 
 class DispatchError(RuntimeError):
     """调度状态不允许当前动作。"""
@@ -127,6 +132,12 @@ def _business_state(run_dir: Path) -> dict[str, Any]:
     except (OSError, json.JSONDecodeError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _business_next_step(run_dir: Path, business: dict[str, Any]) -> str:
+    from cashflow_direct.pipeline import build_short_progress
+
+    return str(build_short_progress(business, run_dir).get("next_step") or "")
 
 
 def _check_run_binding(run_dir: Path, state: dict[str, Any], run_id: str | None = None) -> bool:
@@ -361,6 +372,8 @@ def _semantic_start_params(
     tid: str | None,
     pkt: Path | None,
 ) -> tuple[str, Path, list[str], None] | None:
+    stage = str(business.get("stage", "") or "")
+    stage_kinds = {"waiting_dictionary": "dictionary", "waiting_summary_semantics": "summary"}
     if pkt is not None:
         named_kind = next((k for k, p in SEMANTIC_PREFIXES.items() if pkt.name.startswith(p)), None)
         kind = named_kind or (
@@ -369,11 +382,21 @@ def _semantic_start_params(
         )
         if kind is None:
             return None
+        if stage in ("waiting_component_structure_ai", "waiting_component_structure_confirmation") or (
+            business.get("component_structure_requests") and stage not in stage_kinds
+        ):
+            raise DispatchError("存在未处理业务组成结构待办，结构未完成前不得用显式语义包绕过；请先按 status 处理结构")
+        if stage in stage_kinds and kind != stage_kinds[stage]:
+            raise DispatchError(f"指定语义包不属于当前阶段（当前 {stage}，指定 {kind}），禁止跨阶段混用")
         file_ids = _check_semantic_packet(run_dir, business, kind, pkt)
         accepted = _semantic_accepted_ids(_semantic_section(business, kind), kind)
         unfinished = [v for v in file_ids if v not in accepted]
         if not unfinished:
-            raise DispatchError("指定语义任务包内任务均已由程序接收完成，无需重复开始")
+            next_text = _business_next_step(run_dir, business)
+            raise DispatchError(
+                "指定语义任务包内任务均已由程序接收完成，无需重复开始"
+                + (f"；下一步：{next_text}" if next_text else "")
+            )
         if tid is not None and tid not in file_ids:
             raise DispatchError("任务编号不属于指定语义任务包")
         if tid is not None and tid in accepted:
@@ -383,13 +406,12 @@ def _semantic_start_params(
     if business.get("component_structure_requests"):
         raise DispatchError("存在未处理的业务组成结构待办，无显式包时不自动派发语义任务；请先按 status 给出的下一步处理结构待办")
     kinds = {"waiting_dictionary": ("dictionary", "summary"), "waiting_summary_semantics": ("summary", "dictionary")}.get(
-        str(business.get("stage", "") or ""), (),
+        stage, (),
     )
     for kind in kinds:
         if business.get("account_dictionary_completed" if kind == "dictionary" else "summary_semantics_completed"):
             continue
         section = _semantic_section(business, kind)
-        missing_set = {str(v) for v in section.get("missing_ids", ()) or ()}
         accepted = _semantic_accepted_ids(section, kind)
         sha_map = section.get("batch_sha256") if isinstance(section.get("batch_sha256"), dict) else {}
         prefix = re.escape(SEMANTIC_PREFIXES[kind])
@@ -401,12 +423,18 @@ def _semantic_start_params(
         for name in names:
             candidate = _trace_dir(run_dir) / name
             if not candidate.is_file():
-                continue
+                raise DispatchError(f"批次清单中的语义任务包文件缺失：{name}，不能跳过该包选后续批；请先恢复原始任务包")
             file_ids = _check_semantic_packet(run_dir, business, kind, candidate)
-            pending_ids = [v for v in file_ids if v not in accepted and (not missing_set or v in missing_set)]
-            if not pending_ids or (tid is not None and tid not in pending_ids):
-                continue
-            return tid or pending_ids[0], candidate, file_ids, None
+            pending_ids = [v for v in file_ids if v not in accepted]
+            if tid is not None:
+                if tid not in file_ids:
+                    continue
+                if tid in accepted:
+                    raise DispatchError("指定语义任务编号已由程序接收完成，请开始剩余待办")
+                if pending_ids:
+                    return tid, candidate, file_ids, None
+            elif pending_ids:
+                return pending_ids[0], candidate, file_ids, None
     return None
 
 
@@ -433,7 +461,44 @@ def _resolve_start_params(
     if semantic_params is not None:
         return semantic_params
 
+    stage = str(business.get("stage", "") or "")
+    if pkt is None and tid is None and stage in ("waiting_dictionary", "waiting_summary_semantics"):
+        kind = "dictionary" if stage == "waiting_dictionary" else "summary"
+        remaining_n = len(_semantic_section(business, kind).get("missing_ids", ()) or ())
+        next_text = _business_next_step(run_dir, business)
+        if not remaining_n:
+            raise DispatchError(
+                f"当前阶段语义任务均已由程序接收完成，无需重复开始；下一步：{next_text or '执行 classify 继续分类'}"
+            )
+        raise DispatchError(
+            f"当前阶段语义尚缺 {remaining_n} 项但未匹配到可开始的原始批次文件，请核对批次文件与 status"
+            + (f"；下一步：{next_text}" if next_text else "")
+        )
+
     if manifest is None:
+        raw_manifest = business.get("ai_batch_manifest")
+        if isinstance(raw_manifest, dict) and raw_manifest:
+            m_batches = [b for b in raw_manifest.get("batches", ()) or () if isinstance(b, dict)]
+            ai_file_names = (
+                {str(v) for v in raw_manifest.get("active_files", ()) or ()}
+                | {str(v) for v in raw_manifest.get("superseded_files", ()) or ()}
+                | {str(b.get("file")) for b in m_batches if b.get("file")}
+            )
+            ai_task_ids = (
+                {str(t.get("task_id")) for t in business.get("ai_tasks", ()) or () if isinstance(t, dict) and t.get("task_id")}
+                | {str(v) for v in raw_manifest.get("task_ids", ()) or ()}
+                | {str(v) for b in m_batches for v in b.get("task_ids", ()) or ()}
+            )
+            expired_ai_packet = pkt is not None and (
+                pkt.name in ai_file_names or pkt.name.startswith("AI") or (tid is not None and tid in ai_task_ids)
+            )
+            expired_ai_tid = pkt is None and tid is not None and tid in ai_task_ids
+            if pkt is None or tid is None or expired_ai_packet or expired_ai_tid:
+                next_text = _business_next_step(run_dir, business)
+                raise DispatchError(
+                    "当前AI批次清单无有效 active_files 放行包，禁止用已过期AI包当普通包或自动选包"
+                    + (f"；下一步：{next_text}" if next_text else "；请执行 status 核对")
+                )
         if not tid or pkt is None:
             raise DispatchError("无真实当前AI批次清单时不能省略--packet或--task-id；请显式指定任务文件与编号")
         return tid, pkt, None, None
@@ -467,15 +532,23 @@ def _resolve_start_params(
         | released_ids | deferred_ids
         | {str(v) for b in batches for v in b.get("task_ids", ()) or ()}
     )
+    validation_map = business.get("structured_ai_validation") or {}
     valid_ids = {
         str(item.get("task_id"))
-        for item in (business.get("structured_ai_validation") or {}).get("valid_results", ()) or ()
+        for item in validation_map.get("valid_results", ()) or ()
         if isinstance(item, dict)
     }
+    terminal_ids = {str(v) for v in business.get("ai_terminal_failure_ids", ()) or ()} | {
+        str(v) for v in validation_map.get("terminal_failure_ids", ()) or ()
+    }
+    unverified_ids = {str(v) for v in business.get("ai_unverified_task_ids", ()) or ()} | {
+        str(v) for v in validation_map.get("unverified_ids", ()) or ()
+    }
+    closed_ids = valid_ids | terminal_ids | unverified_ids
 
-    def pick_first(candidates: Sequence[str]) -> str | None:
+    def unfinished_first(candidates: Sequence[str]) -> str | None:
         uniq = list(dict.fromkeys(str(v) for v in candidates if str(v)))
-        return next((v for v in uniq if v not in valid_ids), uniq[0] if uniq else None)
+        return next((v for v in uniq if v not in closed_ids), None)
 
     def load_active(name: str) -> tuple[Path, dict[str, Any], list[str]]:
         batch = batch_by_file.get(name) or {}
@@ -487,6 +560,8 @@ def _resolve_start_params(
 
     def check_ai_task(tid_: str, batch: dict[str, Any]) -> None:
         # 统一在开始阶段校验放行状态与轮次，不再留到完成后拦截
+        if tid_ in closed_ids:
+            raise DispatchError(f"任务编号 {tid_} 已接收或已终止/未核实关闭，不属于未完成编号，禁止重复派发")
         if tid_ in deferred_ids or (released_ids and tid_ not in released_ids):
             raise DispatchError("任务编号属于后轮或未放行任务，禁止拿后轮编号开前轮")
         pkt_round = str(batch.get("round", "") or "")
@@ -495,13 +570,27 @@ def _resolve_start_params(
             raise DispatchError("任务编号轮次与任务包轮次不一致，禁止跨轮次派发")
 
     if pkt is None and tid is None:
-        pkt, batch, b_tasks = load_active(active_files[0])
-        candidates = b_tasks or _packet_task_ids_from_rows(pkt)
-        tid = pick_first(candidates)
-        if not tid:
-            raise DispatchError("当前放行AI包内没有可派发的任务编号")
-        check_ai_task(tid, batch)
-        return tid, pkt, candidates or [tid], manifest
+        if business.get("component_structure_requests"):
+            next_text = _business_next_step(run_dir, business)
+            raise DispatchError(
+                "存在未处理的业务组成结构待办，凭证结构优先，无显式包时不自动派发AI任务"
+                + (f"；下一步：{next_text}" if next_text else "；请先按 status 给出的下一步处理结构待办")
+            )
+        for name in active_files:
+            cand_pkt, cand_batch, b_tasks = load_active(name)
+            candidates = b_tasks or _packet_task_ids_from_rows(cand_pkt)
+            cand_tid = unfinished_first(candidates)
+            if cand_tid is None:
+                continue
+            check_ai_task(cand_tid, cand_batch)
+            return cand_tid, cand_pkt, candidates or [cand_tid], manifest
+        scope_ids = released_ids or {str(v) for b in batches for v in b.get("task_ids", ()) or ()}
+        accepted = len(scope_ids & valid_ids)
+        next_text = _business_next_step(run_dir, business)
+        raise DispatchError(
+            f"当前放行AI任务包内任务均已闭合，无可自动开始的新任务（已收{accepted}/范围内{len(scope_ids)}），禁止重复派发；"
+            f"下一步：{next_text or '执行 status 查看当前进度'}"
+        )
 
     if pkt is None:
         if tid not in ai_ids:
@@ -523,16 +612,24 @@ def _resolve_start_params(
     if not known_ai_file and tid is not None and tid not in ai_ids:
         return tid, pkt, None, manifest
     if pkt.name not in active_set or pkt.name not in batch_by_file:
-        raise DispatchError("指定AI任务包不属于当前放行批次或已过期，禁止开始")
+        next_text = _business_next_step(run_dir, business)
+        raise DispatchError(
+            "指定AI任务包不属于当前放行批次或已过期，禁止开始（不挪用旧批结果）"
+            + (f"；下一步：{next_text}" if next_text else "；请用调度开始自动选取当前未完成包")
+        )
     # AI任务包路径解析后必须严格等于留痕目录下的放行原件
     if pkt.resolve() != (_trace_dir(run_dir) / pkt.name).resolve():
         raise DispatchError("指定AI任务包不是留痕目录下的放行原件，禁止同名异目录绕过")
     pkt, batch, b_tasks = load_active(pkt.name)
     packet_ids = b_tasks or _packet_task_ids_from_rows(pkt)
     if tid is None:
-        tid = pick_first(packet_ids)
+        tid = unfinished_first(packet_ids)
         if not tid:
-            raise DispatchError("指定任务包内没有可提取的任务编号")
+            next_text = _business_next_step(run_dir, business)
+            raise DispatchError(
+                "指定AI任务包内任务均已接收或关闭，无需重复开始"
+                + (f"；下一步：{next_text}" if next_text else "；请执行 status 查看下一步")
+            )
     check_ai_task(tid, batch)
     if not packet_ids or tid not in packet_ids:
         raise DispatchError("任务编号不属于指定任务包，禁止混用其他任务包编号")
@@ -829,6 +926,14 @@ def status(run_dir: Path) -> dict[str, Any]:
     _check_run_binding(run_dir, state)
     count = int(state.get("controller_dispatch_count", 0))
     rotation = count >= CONTROLLER_DISPATCH_LIMIT
+    if rotation:
+        next_step = "先执行交接轮换主控窗口"
+    else:
+        next_step = _business_next_step(run_dir, _business_state(run_dir)) or (
+            "完成当前活动任务并经原导入接受后登记完成"
+            if state.get("active_dispatch")
+            else "可开始下一批串行任务（可不传--task-id和--packet自动选取）"
+        )
     return {
         "context_mode": state["context_mode"],
         "model_binding": state.get("model_binding"),
@@ -836,13 +941,7 @@ def status(run_dir: Path) -> dict[str, Any]:
         "business_anchor": state.get("business_anchor"),
         "controller_dispatch_count": count,
         "rotation_required": rotation,
-        "next_step": (
-            "先执行交接轮换主控窗口"
-            if rotation
-            else "完成当前活动任务并经原导入接受后登记完成"
-            if state.get("active_dispatch")
-            else "可开始下一批串行任务"
-        ),
+        "next_step": next_step,
     }
 
 

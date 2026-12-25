@@ -104,13 +104,18 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument(
                 "--decisions",
                 required=True,
-                help="业务组成确认 JSON；键为凭证，新结构值为含 plan_id 的对象",
+                help=(
+                    "业务组成确认 JSON 对象（内联或文件路径），键为凭证；agent_plan 同级必填非空原始依据 reason。"
+                    "agent_plan 含 business_groups（每组 main_entry_ids、settlement_entry_ids、cash_shares，cash_shares 元素含 entry_id、amount_cent）"
+                    "和 noncash_groups（每组 entry_ids）；有候选方案改填含 plan_id 的对象；"
+                    "选既有行组合填含 entry_ids 的对象，可选 basis_type 取 existing_evidence 或 independent_external"
+                ),
             )
         elif name == "import-component-ai":
             command.add_argument(
                 "--result-path",
                 required=True,
-                help="业务组成AI返回结果 JSONL",
+                help="业务组成AI结果 JSONL，每行必填非空 reason；另含 task_id、voucher_key、review_round、selected_entry_ids 或 selected_plan_id、confidence、reviewer_id、model_id、reviewed_at",
             )
         elif name == "supplement-cash":
             command.add_argument("--opening", required=True, help="期初现金余额，单位元")
@@ -126,7 +131,11 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--execution-windows", default=None, help="执行窗口记录 JSON 文件路径或 JSON 数组字符串（可选，非必需）")
             command.add_argument("--session-id", default=None, help="执行会话标识（可选，非必需；单会话可覆盖本次多条）")
         elif name == "import-ai":
-            command.add_argument("--result-path", required=True, help="AI 返回结果 JSONL")
+            command.add_argument(
+                "--result-path",
+                required=True,
+                help="AI 结果 JSONL，每行必填非空 reason；另含 task_id、component_id、summary、account_path、sources_independent、business_conflict、direction_status、alternative_item_ids、note_ids、review_round、reviewer_id、model_id、reviewed_at、prior_result_difference",
+            )
             command.add_argument("--run-id", default=None, help="核对本次导入所属运行编号")
             command.add_argument("--batch-id", default=None, help="核对本次导入所属当前有效批次")
             command.add_argument("--strict-rounds", action="store_true", help="严格按当前放行轮次和批次导入")
@@ -146,6 +155,9 @@ def build_parser() -> argparse.ArgumentParser:
             )
     commands.choices["status"].add_argument(
         "--full", action="store_true", help="输出完整运行状态（默认仅输出短摘要）"
+    )
+    commands.choices["status"].add_argument(
+        "--brief", action="store_true", help="仅输出简短进度、必要异常和下一步（关键错误优先，不含长待办清单）"
     )
     return parser
 
@@ -188,6 +200,48 @@ _PROGRESS_KEYS = (
     "ai_task_count", "ai_valid_count", "ai_terminal_failure_count",
     "ai_unverified_count", "ai_todo_count", "structure_todo_count", "next_step",
 )
+
+def _brief_status_summary(state: dict, run_dir: Path) -> dict:
+    summary = _short_status_summary(state, run_dir)
+    brief = {
+        key: summary[key]
+        for key in ("run_id", "stage", "overall_status", "context_mode", "structure_todo_count", "active_packet_name")
+        if key in summary
+    }
+    stage = str(state.get("stage", ""))
+    sem_section = None
+    if stage == "waiting_dictionary" and isinstance(state.get("account_dictionary"), dict):
+        sem_section = state["account_dictionary"]
+    elif stage in {"waiting_summary_semantics", "summary_semantics_completed"} and isinstance(state.get("summary_semantics"), dict):
+        sem_section = state["summary_semantics"]
+    if sem_section is not None:
+        total = len(sem_section.get("tasks") or ())
+        missing = len(sem_section.get("missing_ids") or ())
+        brief["stage_task_total"] = total
+        brief["stage_received_count"] = max(0, total - missing)
+        brief["stage_remaining_count"] = missing
+    else:
+        for key in _PROGRESS_KEYS:
+            if key != "next_step" and key in summary:
+                brief[key] = summary[key]
+    if int(summary.get("structure_missing_count") or 0) > 0:
+        brief["structure_missing_count"] = summary["structure_missing_count"]
+    next_step = str(summary.get("next_step") or "")
+    extra_errors: list[str] = []
+    for flag_key, text_key in (("ai_batch_error", "ai_batch_error"), ("structure_tampered", "structure_integrity")):
+        if not summary.get(flag_key):
+            continue
+        text = str(summary.get(text_key) or "")
+        if flag_key == "structure_tampered":
+            brief[flag_key] = True
+        if text:
+            brief[text_key] = text
+            if text not in next_step:
+                extra_errors.append(text)
+    if extra_errors:
+        next_step = "；".join((*extra_errors, next_step)) if next_step else "；".join(extra_errors)
+    brief["next_step"] = next_step
+    return brief
 
 
 def _merge_statement_input(paths: Sequence[Path], statement_path: Path | None) -> tuple[Path, ...]:
@@ -380,7 +434,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             state_path = Path(arguments.run_dir) / "计算留痕数据" / "运行状态.json"
             state = json.loads(state_path.read_text(encoding="utf-8-sig"))
-            result = state if arguments.full else _short_status_summary(state, Path(arguments.run_dir))
+            if arguments.full:
+                result = state
+            elif arguments.brief:
+                result = _brief_status_summary(state, Path(arguments.run_dir))
+            else:
+                result = _short_status_summary(state, Path(arguments.run_dir))
         payload = asdict(result) if hasattr(result, "__dataclass_fields__") else result
         if arguments.command in {"import-ai", "import-summary", "import-dictionary", "import-component-ai"} and isinstance(payload, dict):
             payload = _compact_import_payload(payload)
