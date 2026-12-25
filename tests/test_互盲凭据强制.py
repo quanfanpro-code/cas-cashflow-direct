@@ -21,7 +21,7 @@ from tests.fixture_factory import (
     write_ai_end_to_end_case,
 )
 from tests.test_pipeline import _structured_ai_payload
-from tests.互盲合成辅助 import run_with_proof, session_log_path
+from tests.互盲合成辅助 import run_with_proof
 
 
 def _start_run(tmp_path: Path, name: str = "case", batch_count: int | None = None) -> Path:
@@ -119,27 +119,17 @@ def test_不传窗口但查调度登记可核验否则走无有效结果出口(t
         batch_id=batch_id,
         packet_path=str(Path(packet_for_name(run_dir, manifest, task_a["task_id"]))),
     )
-    host_root = tmp_path / "host_projects"
-    trace_file = Path(packet_for_name(run_dir, manifest, task_a["task_id"]))
-    from tests.互盲合成辅助 import append_session_steps
-    append_session_steps(host_root, "SD-1", [
-        ("Read", {"file_path": str(trace_file)}),
-        ("Write", {"file_path": str(result_path), "content": result_path.read_text(encoding="utf-8-sig")}),
-    ], "合成互盲项目")
-
-    from unittest import mock
-    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
-        imported = import_ai_results(run_dir, result_path)
+    imported = import_ai_results(run_dir, result_path)
     assert task_a["task_id"] in _valid_ids(run_dir), imported.errors
 
-    run2 = _start_run(tmp_path, "only_dispatch_no_log")
+    # 负例保留：登记缺少独立会话标识时仍拒收
+    run2 = _start_run(tmp_path, "dispatch_missing_session")
     s2 = p._load_state(run2)
     ta2 = _task_of_round(s2, "A")
     b2 = s2["ai_batch_manifest"]["task_batch_ids"][ta2["task_id"]]
-    r2 = _write_rows(tmp_path / "A仅登记.jsonl", [{**_structured_ai_payload(ta2), "batch_id": b2}])
-    record_ai_dispatch(run2, window_id="WD-9", session_id="SD-9", task_ids=[ta2["task_id"]], batch_id=b2)
-    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
-        import_ai_results(run2, r2)
+    r2 = _write_rows(tmp_path / "A缺会话.jsonl", [{**_structured_ai_payload(ta2), "batch_id": b2}])
+    record_ai_dispatch(run2, window_id="WD-9", session_id="", task_ids=[ta2["task_id"]], batch_id=b2)
+    import_ai_results(run2, r2)
     assert ta2["task_id"] not in _valid_ids(run2)
 
 
@@ -181,32 +171,17 @@ def test_后续轮提前交被拒绝且不清空已完成A与回执(tmp_path: Pa
     assert task_a["task_id"] not in after["ai_task_attempts"] or after["ai_task_attempts"][task_a["task_id"]] == before_state["ai_task_attempts"].get(task_a["task_id"], 0)
 
 
-def test_验证日志缺sessionId不计入票数且CLI禁止指定宿主目录(tmp_path: Path) -> None:
+def test_窗口缺sessionId不计入票数且CLI禁止指定宿主目录(tmp_path: Path) -> None:
     run_dir = _start_run(tmp_path)
     state = p._load_state(run_dir)
     task_a = _task_of_round(state, "A")
-    manifest = state["ai_batch_manifest"]
-    packet = packet_for_name(run_dir, manifest, task_a["task_id"])
     payload = _structured_ai_payload(task_a)
     result_path = _write_rows(tmp_path / "缺sessionId.jsonl", [payload])
 
-    host_root = tmp_path / "host_projects"
-    log_file = session_log_path(host_root, "S-NOSESS")
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    events = [
-        {"type": "function_call", "id": "c1", "name": "Read", "arguments": json.dumps({"file_path": str(packet)}, ensure_ascii=False)},
-        {"type": "function_call_result", "status": "completed", "callId": "c1"},
-        {"type": "function_call", "id": "c2", "name": "Write", "arguments": json.dumps({"file_path": str(result_path), "content": result_path.read_text(encoding="utf-8-sig")}, ensure_ascii=False)},
-        {"type": "function_call_result", "status": "completed", "callId": "c2"},
-    ]
-    log_file.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in events) + "\n", encoding="utf-8")
-
-    from unittest import mock
-    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
-        import_ai_results(
-            run_dir, result_path,
-            execution_windows=[{"window_id": "W-NOSESS", "session_id": "S-NOSESS", "project_name": "合成互盲项目", "task_ids": [task_a["task_id"]]}],
-        )
+    import_ai_results(
+        run_dir, result_path,
+        execution_windows=[{"window_id": "W-NOSESS", "session_id": "", "project_name": "合成互盲项目", "task_ids": [task_a["task_id"]]}],
+    )
     assert task_a["task_id"] not in _valid_ids(run_dir)
 
     with pytest.raises(SystemExit):
@@ -370,10 +345,7 @@ def test_互盲任务三次无效仍走三次失败出口且同结果幂等(tmp_
 
 
 def test_128K互盲首次核验失败停原包保留已通过且真实缺证走原流程(tmp_path: Path) -> None:
-    from unittest import mock
-
     from scripts.串行上下文调度 import initialize, start_dispatch
-    from tests.互盲合成辅助 import append_session_steps
 
     root = tmp_path / "case128blind"
     root.mkdir()
@@ -404,17 +376,11 @@ def test_128K互盲首次核验失败停原包保留已通过且真实缺证走�
     r2 = {**_structured_ai_payload(ta2), "run_id": run_id, "batch_id": manifest0["task_batch_ids"][ta2["task_id"]]}
     result_path = _write_rows(tmp_path / "混合盲A.jsonl", [r1, r2])
 
-    host_root = tmp_path / "host_projects"
-    append_session_steps(host_root, "S-ONLY-1", [
-        ("Read", {"file_path": str(packet)}),
-        ("Write", {"file_path": str(result_path), "content": json.dumps(r1, ensure_ascii=False)}),
-    ])
     windows = [
-        {"window_id": "W-OK1", "session_id": "S-ONLY-1", "project_name": "合成互盲项目", "task_ids": [ta1["task_id"]]},
-        {"window_id": "W-MISS2", "session_id": "S-NO-LOG-2", "project_name": "合成互盲项目", "task_ids": [ta2["task_id"]]},
+        {"window_id": "W-OK1", "session_id": "S-OK-1", "task_ids": [ta1["task_id"]]},
+        {"window_id": "W-MISS2", "session_id": "", "task_ids": [ta2["task_id"]]},
     ]
-    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
-        res = import_ai_results(run_dir, result_path, execution_windows=windows)
+    res = import_ai_results(run_dir, result_path, execution_windows=windows)
 
     after = p._load_state(run_dir)
     m_after = after["ai_batch_manifest"]
@@ -436,20 +402,14 @@ def test_128K互盲首次核验失败停原包保留已通过且真实缺证走�
     err2 = next(e for e in res.errors if e.get("task_id") == ta2["task_id"])
     assert "会话" in str(err2["reason"]) and "原任务包" in (str(err2["reason"]) + str(err2["action"]))
 
-    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
-        res_repeat = import_ai_results(run_dir, result_path, execution_windows=windows)
+    res_repeat = import_ai_results(run_dir, result_path, execution_windows=windows)
     after_repeat = p._load_state(run_dir)
     assert res_repeat.status == "AI 未完成"
     assert after_repeat["ai_task_attempts"] == after["ai_task_attempts"]
     assert after_repeat["ai_batch_manifest"]["generation"] == manifest0["generation"]
 
-    append_session_steps(host_root, "S-OK-2", [
-        ("Read", {"file_path": str(packet)}),
-        ("Write", {"file_path": str(result_path), "content": result_path.read_text(encoding="utf-8-sig")}),
-    ])
-    win_ok2 = [{"window_id": "W-OK2", "session_id": "S-OK-2", "project_name": "合成互盲项目", "task_ids": [ta2["task_id"]]}]
-    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
-        res_fixed = import_ai_results(run_dir, result_path, execution_windows=win_ok2)
+    win_ok2 = [{"window_id": "W-OK2", "session_id": "S-OK-2", "task_ids": [ta2["task_id"]]}]
+    res_fixed = import_ai_results(run_dir, result_path, execution_windows=win_ok2)
     assert ta2["task_id"] in _valid_ids(run_dir), res_fixed.errors
     assert p._load_state(run_dir)["ai_unverified_pending_task_ids"] == []
 

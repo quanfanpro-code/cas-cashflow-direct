@@ -2,11 +2,14 @@
 
 import argparse
 import json
+import os
+import subprocess
+import sys
 from dataclasses import asdict
 from collections.abc import Sequence
 from pathlib import Path
 
-from cashflow_direct.intake import choose_input_files
+from cashflow_direct.intake import _sha256, choose_input_files
 from cashflow_direct.paired_input import prepare_paired_input
 from cashflow_direct.decision_policy import (
     AUTOMATIC_CHANGE_SCORE_OPTIONS,
@@ -47,9 +50,9 @@ def build_parser() -> argparse.ArgumentParser:
     preflight.add_argument("--performance", required=True, help="实际执行的重要性，单位元")
     preflight.add_argument("--trivial", required=True, help="明显微小错报临界值，单位元")
     preflight.add_argument("--output-parent", help="由 Skill 自动传递的输出父目录")
-    preflight.add_argument("--statement-path", help="客户现有现金流量表正表文件；指定后只认该文件，识别失败即报错")
+    preflight.add_argument("--statement-path", help="客户现有现金流量表正表文件；指定后只认该文件，识别失败即报错；未列入 --paths 时自动并入并去重，内容重复冲突会明确报错")
     preflight.add_argument("--statement-period-end", help="客户正表期间截止日 YYYY-MM-DD；正表表头没有日期时，向用户确认后传入")
-    preflight.add_argument("--context-mode", choices=("1M", "128K"), default="1M", help="上下文模式；1M不走128K调度，128K须在派业务前完成调度初始化")
+    preflight.add_argument("--context-mode", choices=("1M", "128K"), default="1M", help="上下文模式；1M不走128K调度，128K预检成功自动初始化并绑定本次调度")
     preflight.add_argument("--notes", help="公司特殊规则注意事项文本文件路径（UTF-8），可选")
     preflight.add_argument(
         "--automatic-change-threshold",
@@ -81,9 +84,17 @@ def build_parser() -> argparse.ArgumentParser:
         command = commands.add_parser(name)
         command.add_argument("--run-dir", required=True, help="由上一阶段自动传递的运行目录")
         if name == "confirm-mapping":
-            command.add_argument("--decisions", required=True, help="字段映射确认 JSON")
+            command.add_argument(
+                "--decisions",
+                required=True,
+                help='字段映射确认内联 JSON：字段填 "文件ID:工作表:角色":"列字母"（角色如 debit、credit、account_name），疑似正表/数据表填 "文件ID:statement:工作表":"use" 或 "文件ID:dataset:工作表":"ignore"；示例：{"FILE123:序时账:debit":"E","FILE123:statement:现流表":"use"}',
+            )
         elif name == "confirm-account-mapping":
-            command.add_argument("--decisions", required=True, help="客户一级科目映射确认 JSON")
+            command.add_argument(
+                "--decisions",
+                required=True,
+                help='客户一级科目映射确认内联 JSON，键为原一级科目、值为标准一级科目名称；示例：{"客户自定义成本":"生产成本"}',
+            )
             command.add_argument("--source", choices=("user", "model"), default="model", help="确认来源：user 用户确认，model 模型判断（默认）")
         elif name == "confirm-cash":
             command.add_argument("--decisions", required=True, help="现金范围决定 JSON")
@@ -108,18 +119,18 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument("--source-note", required=True, help="补充数据的资料来源说明")
         elif name == "import-dictionary":
             command.add_argument("--result-path", required=True, help="科目语义 AI 返回结果 JSONL")
-            command.add_argument("--execution-windows", default=None, help="执行窗口记录 JSON 文件路径或 JSON 数组字符串（128K核验读写来源）")
-            command.add_argument("--session-id", default=None, help="执行会话标识（128K简便核验方式，单会话可覆盖本次多条）")
+            command.add_argument("--execution-windows", default=None, help="执行窗口记录 JSON 文件路径或 JSON 数组字符串（可选，非必需）")
+            command.add_argument("--session-id", default=None, help="执行会话标识（可选，非必需；单会话可覆盖本次多条）")
         elif name == "import-summary":
             command.add_argument("--result-path", required=True, help="摘要语义 AI 返回结果 JSONL")
-            command.add_argument("--execution-windows", default=None, help="执行窗口记录 JSON 文件路径或 JSON 数组字符串（128K核验读写来源）")
-            command.add_argument("--session-id", default=None, help="执行会话标识（128K简便核验方式，单会话可覆盖本次多条）")
+            command.add_argument("--execution-windows", default=None, help="执行窗口记录 JSON 文件路径或 JSON 数组字符串（可选，非必需）")
+            command.add_argument("--session-id", default=None, help="执行会话标识（可选，非必需；单会话可覆盖本次多条）")
         elif name == "import-ai":
             command.add_argument("--result-path", required=True, help="AI 返回结果 JSONL")
             command.add_argument("--run-id", default=None, help="核对本次导入所属运行编号")
             command.add_argument("--batch-id", default=None, help="核对本次导入所属当前有效批次")
             command.add_argument("--strict-rounds", action="store_true", help="严格按当前放行轮次和批次导入")
-            command.add_argument("--execution-windows", default=None, help="执行窗口记录 JSON 文件路径或 JSON 数组字符串")
+            command.add_argument("--execution-windows", default=None, help="执行窗口记录 JSON 文件路径或 JSON 数组字符串（可选，非必需）")
         elif name == "record-ai-dispatch":
             command.add_argument("--task-ids", nargs="+", required=True, help="实际派发的任务编号")
             command.add_argument("--window-id", required=True, help="实际执行窗口标识")
@@ -145,12 +156,17 @@ def _compact_import_payload(payload: dict) -> dict:
     if "errors" in compact or errors:
         compact["errors"] = errors[:10]
         compact["error_count"] = len(errors)
+        error_task_ids = {str(e.get("task_id")) for e in errors if isinstance(e, dict) and e.get("task_id")}
+        if error_task_ids:
+            compact["error_task_count"] = len(error_task_ids)
         if len(errors) > 10:
             compact["errors_truncated"] = True
     missing = compact.get("missing_ids")
-    if isinstance(missing, (list, tuple)) and len(missing) > 30:
-        compact["missing_ids"] = list(missing[:30])
-        compact["missing_ids_truncated"] = True
+    if isinstance(missing, (list, tuple)):
+        compact.setdefault("missing_count", len(missing))
+        if len(missing) > 30:
+            compact["missing_ids"] = list(missing[:30])
+            compact["missing_ids_truncated"] = True
     return compact
 
 
@@ -164,6 +180,61 @@ def _short_status_summary(state: dict, run_dir: Path | None = None) -> dict:
     }
     summary.update(build_short_progress(state, run_dir))
     return summary
+
+
+_PROGRESS_KEYS = (
+    "business_count", "business_auto", "business_manual",
+    "business_pending_ai", "business_pending_human",
+    "ai_task_count", "ai_valid_count", "ai_terminal_failure_count",
+    "ai_unverified_count", "ai_todo_count", "structure_todo_count", "next_step",
+)
+
+
+def _merge_statement_input(paths: Sequence[Path], statement_path: Path | None) -> tuple[Path, ...]:
+    merged: list[Path] = []
+    seen: set[Path] = set()
+    for item in paths:
+        resolved = Path(item).resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            merged.append(Path(item))
+    if statement_path is None:
+        return tuple(merged)
+    target = Path(statement_path)
+    if not target.is_file():
+        raise ValueError(f"指定的正表文件不存在或无法读取：{target}")
+    target_resolved = target.resolve()
+    target_size = target.stat().st_size
+    target_hash: str | None = None
+    for item in merged:
+        other = Path(item).resolve()
+        if other == target_resolved or not other.is_file() or other.stat().st_size != target_size:
+            continue
+        if target_hash is None:
+            target_hash = _sha256(target_resolved)
+        if _sha256(other) == target_hash:
+            raise ValueError(
+                "指定正表路径与其他输入文件内容完全重复，按内容去重会排除指定正表（冲突不静默取舍）："
+                f"正表={target_resolved}；重复输入={other}；请从 --paths 移除重复副本后重试"
+            )
+    if target_resolved not in seen:
+        merged.append(target_resolved)
+    return tuple(merged)
+
+
+def _attach_short_progress(payload: dict, run_dir: Path, *, include_progress: bool = False) -> tuple[dict, dict]:
+    from cashflow_direct.pipeline import build_short_progress
+
+    state_file = Path(run_dir) / "计算留痕数据" / "运行状态.json"
+    if not state_file.is_file():
+        return {}, {}
+    state = json.loads(state_file.read_text(encoding="utf-8-sig"))
+    progress = build_short_progress(state, Path(run_dir))
+    if progress.get("next_step"):
+        payload["next_step"] = progress["next_step"]
+    if include_progress:
+        payload["progress"] = {key: progress[key] for key in _PROGRESS_KEYS if key in progress}
+    return state, progress
 
 
 def _load_json_argument(value: str) -> object:
@@ -190,21 +261,38 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if arguments.notes
                 else None
             )
-            inputs = (
+            raw_inputs = (
                 tuple(Path(item) for item in arguments.paths)
                 if arguments.paths
                 else choose_input_files()
             )
+            statement_path = None if arguments.statement_path is None else Path(arguments.statement_path)
+            inputs = _merge_statement_input(raw_inputs, statement_path)
             result = run_preflight(
                 inputs,
                 (arguments.overall, arguments.performance, arguments.trivial),
                 None if arguments.output_parent is None else Path(arguments.output_parent),
-                None if arguments.statement_path is None else Path(arguments.statement_path),
+                statement_path,
                 notes=notes,
                 automatic_change_threshold=arguments.automatic_change_threshold,
                 statement_period_end=arguments.statement_period_end,
                 context_mode=arguments.context_mode,
             )
+            if arguments.context_mode == "128K" and hasattr(result, "run_dir"):
+                run_dir = Path(result.run_dir).resolve()
+                script = (Path(__file__).resolve().parents[2] / "scripts" / "串行上下文调度.py").resolve()
+                proc = subprocess.run(
+                    [
+                        sys.executable, str(script), "初始化",
+                        "--run-dir", str(run_dir), "--mode", "128K",
+                        "--backup-root", str(Path.home() / "BackUp" / run_dir.name),
+                        "--run-id", str(getattr(result, "run_id", "") or ""),
+                    ],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(f"128K调度初始化失败：{(proc.stdout or proc.stderr or '').strip()}")
         elif arguments.command == "confirm-mapping":
             result = confirm_mapping(Path(arguments.run_dir), json.loads(arguments.decisions))
         elif arguments.command == "confirm-account-mapping":
@@ -296,23 +384,34 @@ def main(argv: Sequence[str] | None = None) -> int:
         payload = asdict(result) if hasattr(result, "__dataclass_fields__") else result
         if arguments.command in {"import-ai", "import-summary", "import-dictionary", "import-component-ai"} and isinstance(payload, dict):
             payload = _compact_import_payload(payload)
-        if arguments.command in {"import-ai", "finalize"} and isinstance(payload, dict):
-            from cashflow_direct.pipeline import build_short_progress
-
-            run_dir = Path(arguments.run_dir)
-            state_file = run_dir / "计算留痕数据" / "运行状态.json"
-            if state_file.is_file():
-                latest_state = json.loads(state_file.read_text(encoding="utf-8-sig"))
-                progress = build_short_progress(latest_state, run_dir)
-                payload["progress"] = {
-                    key: progress[key]
-                    for key in (
-                        "business_count", "business_auto", "business_manual",
-                        "business_pending_ai", "business_pending_human",
-                        "ai_task_count", "ai_valid_count", "ai_terminal_failure_count",
-                        "ai_unverified_count", "ai_todo_count", "structure_todo_count", "next_step",
-                    )
-                }
+        if arguments.command in {"import-ai", "classify", "finalize"} and isinstance(payload, dict):
+            state, progress = _attach_short_progress(payload, Path(arguments.run_dir), include_progress=True)
+            if arguments.command == "classify" and int(progress.get("structure_todo_count") or 0) > 0 and "结构" in str(progress.get("next_step", "")):
+                payload["stage"] = state.get("stage", "")
+                payload["pipeline_status"] = payload.get("status", "")
+                payload["status"] = "待确认业务组成结构"
+        elif arguments.command == "preflight" and isinstance(payload, dict):
+            run_dir = Path(payload["run_dir"])
+            _state, progress = _attach_short_progress(payload, run_dir, include_progress=True)
+            payload["context_mode"] = _state.get("context_mode", arguments.context_mode)
+            questions = list(progress.get("mapping_questions", ()) or ())
+            payload["mapping_questions"] = questions[:20]
+            if progress.get("mapping_questions_truncated") or len(questions) > 20:
+                payload["mapping_questions_truncated"] = True
+            if progress.get("mapping_decisions_example"):
+                payload["mapping_decisions_example"] = progress["mapping_decisions_example"]
+            if progress.get("account_mapping_pending"):
+                payload["account_mapping_pending"] = progress["account_mapping_pending"]
+        elif isinstance(payload, dict) and arguments.command in {
+            "confirm-mapping", "confirm-account-mapping", "confirm-cash", "confirm-notes", "supplement-cash",
+        }:
+            _state, progress = _attach_short_progress(payload, Path(arguments.run_dir))
+            if progress.get("next_step"):
+                payload["next_action"] = progress["next_step"]
+        elif isinstance(payload, dict) and arguments.command in {
+            "scan-accounts", "confirm-components", "import-dictionary", "import-summary", "import-component-ai",
+        }:
+            _attach_short_progress(payload, Path(arguments.run_dir))
         print(json.dumps(payload, ensure_ascii=False, default=str))
         return 0
     except Exception as exc:

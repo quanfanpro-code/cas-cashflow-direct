@@ -76,7 +76,8 @@ def test_preflight_context_mode_cli_and_state(tmp_path: Path, capsys) -> None:
     pre = json.loads(capsys.readouterr().out)
     run_dir = Path(pre["run_dir"])
     assert _state(run_dir)["context_mode"] == "128K"
-    assert not (run_dir / "计算留痕数据" / "上下文调度状态.json").exists()
+    sched = json.loads((run_dir / "计算留痕数据" / "上下文调度状态.json").read_text(encoding="utf-8-sig"))
+    assert sched["context_mode"] == "128K" and sched["run_id"] == _state(run_dir)["run_id"]
 
     run_1m = run_preflight([source], ("1000000", "750000", "50000"), output_parent=tmp_path / "out1m")
     assert _state(run_1m.run_dir)["context_mode"] == "1M"

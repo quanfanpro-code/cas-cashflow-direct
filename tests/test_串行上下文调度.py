@@ -92,7 +92,7 @@ def test_handoff_resets_rotation_and_returns_summary(tmp_path: Path):
     result.write_text("{}\n", encoding="utf-8-sig")
     complete_dispatch(run_dir, "task-A", result, packet, tmp_path / "backup")
     info = handoff(run_dir)
-    assert set(info) == {"context_mode", "model_binding", "active_dispatch", "business_anchor", "rotation_required"}
+    assert set(info) == {"context_mode", "model_binding", "rotation_required", "current_packet", "rules", "short_receipt"}
     assert status(run_dir)["controller_dispatch_count"] == 0
     assert status(run_dir)["rotation_required"] is False
 
@@ -390,3 +390,285 @@ def test_recover_cannot_bypass_completed_count_and_rotation(tmp_path: Path):
     recovered2 = recover_dispatch(run_dir, "A3", "无结果正常恢复", backup)
     assert recovered2["active_dispatch"] is None
     assert recovered2["controller_dispatch_count"] == 0
+
+
+def _semantic_setup(tmp_path: Path, kind: str) -> tuple[Path, Path, Path, Path]:
+    root = tmp_path / f"sem_{kind}"
+    trace = root / "计算留痕数据"
+    trace.mkdir(parents=True)
+    backup = tmp_path / f"backup_{kind}"
+    if kind == "dictionary":
+        p1 = trace / "科目语义待判断_第01批.jsonl"
+        p2 = trace / "科目语义待判断_第02批.jsonl"
+        p1.write_text('{"task_id":"D1","account":"科目一"}\n{"task_id":"D2","account":"科目二"}\n', encoding="utf-8-sig")
+        p2.write_text('{"task_id":"D3","account":"科目三"}\n', encoding="utf-8-sig")
+        business = {
+            "run_id": "RUN-SEM",
+            "context_mode": "128K",
+            "stage": "waiting_dictionary",
+            "ai_tasks": [{"task_id": "AI-X", "context": ""}],
+            "account_dictionary": {
+                "tasks": [
+                    {"task_id": "D1", "account": "科目一"},
+                    {"task_id": "D2", "account": "科目二"},
+                    {"task_id": "D3", "account": "科目三"},
+                ],
+                "valid_results": [],
+                "missing_ids": ["D1", "D2", "D3"],
+                "import_locations": {},
+                "batch_sha256": {p1.name: sha256_file(p1), p2.name: sha256_file(p2)},
+            },
+            "account_dictionary_completed": False,
+        }
+    else:
+        p1 = trace / "摘要语义待判断_第01批.jsonl"
+        p2 = trace / "摘要语义待判断_第02批.jsonl"
+        p1.write_text('{"task_id":"S1","summary":"付货款甲"}\n', encoding="utf-8-sig")
+        p2.write_text('{"task_id":"S2","summary":"收货款乙"}\n', encoding="utf-8-sig")
+        business = {
+            "run_id": "RUN-SEM",
+            "context_mode": "128K",
+            "stage": "waiting_summary_semantics",
+            "ai_tasks": [{"task_id": "AI-X", "context": ""}],
+            "summary_semantics": {
+                "tasks": [
+                    {"task_id": "S1", "summary": "付货款甲"},
+                    {"task_id": "S2", "summary": "收货款乙"},
+                ],
+                "results": [],
+                "missing_ids": ["S1", "S2"],
+                "import_locations": {},
+                "batch_sha256": {p1.name: sha256_file(p1), p2.name: sha256_file(p2)},
+            },
+            "summary_semantics_completed": False,
+        }
+    _save_business(root, business)
+    initialize(root, "128K", "m", backup, run_id="RUN-SEM")
+    return root, p1, p2, backup
+
+
+def _accept_semantic(root: Path, kind: str, task_ids: list[str], result_file: Path) -> None:
+    business = _load_business(root)
+    anchor = root / "计算留痕数据" / "运行状态.json"
+    if kind == "dictionary":
+        pending = business["account_dictionary"]
+        done = {item["task_id"] for item in pending["valid_results"]}
+        for tid in task_ids:
+            if tid not in done:
+                pending["valid_results"].append({"task_id": tid, "account": tid})
+        pending["missing_ids"] = [t["task_id"] for t in pending["tasks"] if t["task_id"] not in task_ids and t["task_id"] not in done]
+        for tid in task_ids:
+            pending["import_locations"][tid] = {"line": 1, "file": result_file.name}
+        result_file.write_text(json.dumps({"task_id": task_ids[0]}) + "\n", encoding="utf-8")
+    else:
+        pending = business["summary_semantics"]
+        summaries = {t["task_id"]: t["summary"] for t in pending["tasks"]}
+        existing = {r["summary"] for r in pending["results"]}
+        for tid in task_ids:
+            if summaries[tid] not in existing:
+                pending["results"].append({"summary": summaries[tid], "status": "agent_complete", "spans": []})
+        pending["missing_ids"] = [t["task_id"] for t in pending["tasks"] if summaries[t["task_id"]] not in {r["summary"] for r in pending["results"]}]
+        for tid in task_ids:
+            pending["import_locations"][tid] = {"line": 1, "file": result_file.name}
+        result_file.write_text(json.dumps({"summary": summaries[task_ids[0]]}) + "\n", encoding="utf-8")
+    _save_business(root, business)
+    assert anchor.is_file()
+
+
+def test_dictionary_packet_requires_business_acceptance_and_chains_next(tmp_path: Path):
+    root, p1, p2, backup = _semantic_setup(tmp_path, "dictionary")
+    anchor = root / "计算留痕数据" / "运行状态.json"
+    started = start_dispatch(root, window_id="W1", backup_root=backup)
+    assert started["task_id"] == "D1"
+    assert Path(started["packet_path"]).resolve() == p1.resolve()
+    suggested = Path(started["suggested_result_path"])
+    assert not suggested.exists()
+    assert "import-dictionary" in started["import_command"]
+    assert str(suggested) in started["import_command"]
+
+    out = root / "语义结果1.jsonl"
+    out.write_text('{"task_id":"D1"}\n', encoding="utf-8")
+    # 仅写出结果文件、程序未接收，不能完成
+    with pytest.raises(DispatchError, match="接收"):
+        complete_dispatch(root, "D1", out, anchor, backup)
+
+    # 部分接收也不能完成整个活动包
+    _accept_semantic(root, "dictionary", ["D1"], out)
+    with pytest.raises(DispatchError, match="接收"):
+        complete_dispatch(root, "D1", out, anchor, backup)
+
+    # 整包接收后，下一次开始自动完成上一包并直接选出下一包未完成任务
+    _accept_semantic(root, "dictionary", ["D2"], out)
+    nxt = start_dispatch(root, window_id="W2", backup_root=backup)
+    assert nxt["task_id"] == "D3"
+    assert Path(nxt["packet_path"]).resolve() == p2.resolve()
+    st = status(root)
+    assert st["controller_dispatch_count"] == 1
+    assert st["active_dispatch"]["task_id"] == "D3"
+    assert Path(st["active_dispatch"]["packet_path"]).resolve() == p2.resolve()
+
+    out2 = root / "语义结果2.jsonl"
+    _accept_semantic(root, "dictionary", ["D3"], out2)
+    done = complete_dispatch(root, "D3", out2, anchor, backup)
+    assert done["active_dispatch"] is None
+    assert done["controller_dispatch_count"] == 2
+    assert done["completed_task_ids"] == ["D1", "D3"]
+
+
+def test_summary_packet_completion_ignores_unrelated_ai_tasks_and_output_only(tmp_path: Path):
+    root, p1, p2, backup = _semantic_setup(tmp_path, "summary")
+    anchor = root / "计算留痕数据" / "运行状态.json"
+    started = start_dispatch(root, "S1", p1, "W1", backup)
+    assert started["import_command"].find("import-summary") >= 0
+    suggested = Path(started["suggested_result_path"])
+    assert not suggested.exists()
+
+    out = root / "摘要结果1.jsonl"
+    out.write_text('{"task_id":"S1","outcome":"source_insufficient"}\n', encoding="utf-8")
+    with pytest.raises(DispatchError, match="接收"):
+        complete_dispatch(root, "S1", out, anchor, backup)
+
+    _accept_semantic(root, "summary", ["S1"], out)
+    complete_dispatch(root, "S1", out, anchor, backup)
+    nxt = start_dispatch(root, window_id="W2", backup_root=backup)
+    assert nxt["task_id"] == "S2"
+    assert Path(nxt["packet_path"]).resolve() == p2.resolve()
+
+
+def test_start_receipt_suggests_fresh_result_path_and_handoff_has_no_answers(tmp_path: Path, capsys):
+    from scripts.串行上下文调度 import main as sched_main
+
+    root, p1, p2, backup = _semantic_setup(tmp_path, "dictionary")
+    first = start_dispatch(root, window_id="W1", backup_root=backup)
+    info = handoff(root, backup)
+    assert "business_anchor" not in info
+    assert info.get("current_packet") is not None
+    assert info["current_packet"]["packet_path"] == first["packet_path"]
+    assert info["short_receipt"]["next_step"]
+    assert info["rules"]
+    text = json.dumps(info, ensure_ascii=False)
+    assert "科目一" not in text and "node_concepts" not in text
+
+    # 未接收活动包交接后仍保留占用，可续作登记
+    assert status(root)["active_dispatch"]["task_id"] == "D1"
+    recover_dispatch(root, "D1", "测试清理", backup)
+    again = start_dispatch(root, window_id="W3", backup_root=backup)
+    assert not Path(again["suggested_result_path"]).exists()
+    assert again["suggested_result_path"] != first["suggested_result_path"]
+    recover_dispatch(root, "D1", "切换下一包", backup)
+
+    assert sched_main(["开始", "--run-dir", str(root), "--packet", str(p2), "--window-id", "W4", "--backup-root", str(backup)]) == 0
+    cli_started = json.loads(capsys.readouterr().out)
+    assert not Path(cli_started["suggested_result_path"]).exists()
+    assert Path(cli_started["packet_path"]).resolve() == p2.resolve()
+
+
+def test_semantic_start_checks_batch_hash_original_name_and_known_ids(tmp_path: Path):
+    root, p1, p2, backup = _semantic_setup(tmp_path, "dictionary")
+    original_bytes = p1.read_bytes()
+    try:
+        p1.write_bytes(original_bytes + b"\n")
+        with pytest.raises(DispatchError, match="哈希|改动|原件|批次"):
+            start_dispatch(root, "D1", p1, "W-tamper", backup)
+        assert status(root)["active_dispatch"] is None
+    finally:
+        p1.write_bytes(original_bytes)
+
+    # 不在批次清单内的同前缀批次文件，即使内容复制真实任务也拒绝放行
+    fake_batch = p1.parent / "科目语义待判断_第99批.jsonl"
+    fake_batch.write_bytes(original_bytes)
+    with pytest.raises(DispatchError, match="批次|清单|哈希|原件|任务包"):
+        start_dispatch(root, "D1", fake_batch, "W-renamed", backup)
+
+    # 不在原语义任务清单中的未知编号，即使文件哈希登记过也拒绝
+    unknown_packet = p1.parent / "科目语义待判断_第03批.jsonl"
+    unknown_packet.write_text('{"task_id":"UNKNOWN-D"}\n', encoding="utf-8-sig")
+    business = _load_business(root)
+    business["account_dictionary"]["batch_sha256"][unknown_packet.name] = sha256_file(unknown_packet)
+    _save_business(root, business)
+    with pytest.raises(DispatchError, match="编号|任务|不属于"):
+        start_dispatch(root, "UNKNOWN-D", unknown_packet, "W-unknown", backup)
+
+    # 旧状态缺少 batch_sha256 时保留兼容，原始批次名与留痕目录仍可使用
+    business = _load_business(root)
+    business["account_dictionary"].pop("batch_sha256")
+    _save_business(root, business)
+    legacy = start_dispatch(root, "D1", p1, "W-legacy", backup)
+    assert legacy["task_id"] == "D1"
+
+
+def test_semantic_auto_complete_only_uses_restricted_result_and_explicit_complete_fallback(tmp_path: Path):
+    root, p1, p2, backup = _semantic_setup(tmp_path, "dictionary")
+    anchor = root / "计算留痕数据" / "运行状态.json"
+    start_dispatch(root, "D1", p1, "W1", backup)
+
+    # 结果在留痕/运行目录之外：不猜外部路径、不拿运行状态冒充结果，不自动假登记
+    ext_result = tmp_path / "目录外结果.jsonl"
+    ext_result.write_text('{"task_id":"D1"}\n', encoding="utf-8")
+    business = _load_business(root)
+    business["account_dictionary"]["valid_results"] = [{"task_id": "D1"}, {"task_id": "D2"}]
+    business["account_dictionary"]["missing_ids"] = ["D3"]
+    business["account_dictionary"]["import_locations"] = {
+        "D1": {"line": 1, "file": str(ext_result)},
+        "D2": {"line": 2, "file": str(ext_result)},
+    }
+    _save_business(root, business)
+
+    with pytest.raises(DispatchError, match="活动任务"):
+        start_dispatch(root, window_id="W2-auto", backup_root=backup)
+    assert status(root)["active_dispatch"] is not None
+    assert status(root)["controller_dispatch_count"] == 0
+
+    # 无位置记录时同样不能用运行状态锚点冒充结果自动登记
+    business = _load_business(root)
+    business["account_dictionary"]["import_locations"] = {}
+    _save_business(root, business)
+    with pytest.raises(DispatchError, match="活动任务"):
+        start_dispatch(root, window_id="W2-no-loc", backup_root=backup)
+
+    # 显式 完成 传入真实外部路径，且整包已接收，可正常登记
+    done = complete_dispatch(root, "D1", ext_result, anchor, backup)
+    assert done["active_dispatch"] is None
+    assert done["controller_dispatch_count"] == 1
+
+
+def test_structure_pending_blocks_semantic_auto_start_and_handoff_uses_status_next_step(tmp_path: Path):
+    from cashflow_direct.pipeline import build_short_progress
+
+    root = tmp_path / "run_struct"
+    trace = root / "计算留痕数据"
+    trace.mkdir(parents=True)
+    backup = tmp_path / "backup_struct"
+    pkt = trace / "科目语义待判断_第01批.jsonl"
+    pkt.write_text('{"task_id":"D1","account":"科目一"}\n', encoding="utf-8-sig")
+    business = {
+        "run_id": "R-STRUCT",
+        "context_mode": "128K",
+        "stage": "waiting_dictionary",
+        "component_structure_requests": [{"voucher_key": "V1", "cash_delta_cent": 12}],
+        "account_dictionary": {
+            "tasks": [{"task_id": "D1", "account": "科目一"}],
+            "valid_results": [],
+            "missing_ids": ["D1"],
+            "import_locations": {},
+            "batch_sha256": {pkt.name: sha256_file(pkt)},
+        },
+        "account_dictionary_completed": False,
+    }
+    _save_business(root, business)
+    initialize(root, "128K", "m", backup, run_id="R-STRUCT")
+
+    expected_next = build_short_progress(_load_business(root), root)["next_step"]
+    assert "结构" in expected_next
+    info = handoff(root, backup)
+    assert info["short_receipt"]["next_step"] == expected_next
+    rules_text = "；".join(info["rules"])
+    assert "session-id 与读写日志非必需" not in rules_text
+    assert "科目" in rules_text and "record-ai-dispatch" in rules_text
+
+    with pytest.raises(DispatchError, match="结构|status"):
+        start_dispatch(root, window_id="W-auto", backup_root=backup)
+    assert status(root)["active_dispatch"] is None
+
+    explicit = start_dispatch(root, "D1", pkt, "W-explicit", backup)
+    assert explicit["task_id"] == "D1"

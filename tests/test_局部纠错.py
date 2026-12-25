@@ -639,13 +639,15 @@ def _write_semantic_case_workbook(path: Path) -> Path:
     return path
 
 
-def test_128K科目语义导入需真实调度原包与读写证明且混入按行隔离(tmp_path: Path) -> None:
-    from unittest import mock
+def _forbid_host_session_proof(*_args, **_kwargs):
+    raise AssertionError("128K科目/摘要导入不应核验宿主会话读写日志")
 
+
+def test_128K科目语义导入需调度原包与哈希无需宿主日志且混入按行隔离(monkeypatch, tmp_path: Path) -> None:
     from cashflow_direct.cli import main as cli_main
     from scripts.串行上下文调度 import initialize, recover_dispatch, start_dispatch
-    from tests.互盲合成辅助 import append_session_steps
 
+    monkeypatch.setattr(p, "verify_blind_execution", _forbid_host_session_proof)
     source = _write_semantic_case_workbook(tmp_path / "科目.xlsx")
     pre = run_preflight([source], ("1000000", "750000", "50000"), tmp_path / "out", context_mode="128K")
     confirm_cash_scope(pre.run_dir, pre.recommended_cash_decisions)
@@ -677,33 +679,34 @@ def test_128K科目语义导入需真实调度原包与读写证明且混入按�
         pass
     else:
         with pytest.raises(RuntimeError, match="任务包|原件|路径"):
-            import_dictionary_results(run_dir, res_path, session_id="S-OUT")
+            import_dictionary_results(run_dir, res_path)
         recover_dispatch(run_dir, t0["task_id"], "恢复异目录包", backup)
 
     start_dispatch(run_dir, t0["task_id"], packet, "W-real", backup)
-    host_root = tmp_path / "host_dict"
-    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
-        no_proof = import_dictionary_results(run_dir, res_path)
-        assert no_proof["status"] == "AI 未完成"
-        assert t0["task_id"] in no_proof["missing_ids"]
-        assert no_proof["errors"]
+    original_packet = packet.read_bytes()
+    packet.write_bytes(original_packet + b"\n")
+    try:
+        with pytest.raises(RuntimeError, match="哈希|原|改动"):
+            import_dictionary_results(run_dir, res_path)
+    finally:
+        packet.write_bytes(original_packet)
 
-        fake_log_import = import_dictionary_results(run_dir, res_path, session_id="S-DICT-EMPTY")
-        assert fake_log_import["status"] == "AI 未完成"
-        assert t0["task_id"] in fake_log_import["missing_ids"]
-
-        res_mix = tmp_path / "科目混合.jsonl"
-        row1 = {"task_id": t1["task_id"], "account": t1["account"], "node_concepts": [], "relations": []}
-        _write_jsonl(res_mix, [_json_line(row0), _json_line(row1), _json_line({"task_id": "OUTSIDE-X", "account": "无"})])
-        append_session_steps(host_root, "S-DICT-OK", [
-            ("Read", {"file_path": str(packet)}),
-            ("Write", {"file_path": str(res_mix), "content": res_mix.read_text(encoding="utf-8-sig")}),
-        ])
-        mix_out = import_dictionary_results(run_dir, res_mix, session_id="S-DICT-OK")
-        assert t0["task_id"] not in mix_out["missing_ids"]
-        assert t1["task_id"] not in mix_out["missing_ids"]
-        assert mix_out["status"] == "科目语义已导入"
-        assert any(e.get("task_id") == "OUTSIDE-X" for e in mix_out["errors"])
+    # 无 session-id、无任何宿主读写日志也可导入；重复行与未知编号仍按行隔离
+    res_mix = tmp_path / "科目混合.jsonl"
+    row1 = {"task_id": t1["task_id"], "account": t1["account"], "node_concepts": [], "relations": []}
+    _write_jsonl(res_mix, [
+        _json_line(row0),
+        _json_line(row0),
+        _json_line(row1),
+        _json_line({"task_id": "OUTSIDE-X", "account": "无"}),
+    ])
+    mix_out = import_dictionary_results(run_dir, res_mix)
+    assert mix_out["status"] == "科目语义已导入", mix_out
+    assert mix_out["missing_ids"] == []
+    assert t0["task_id"] not in mix_out["missing_ids"]
+    assert t1["task_id"] not in mix_out["missing_ids"]
+    assert any(e.get("task_id") == "OUTSIDE-X" for e in mix_out["errors"])
+    assert any("重复" in e.get("reason", "") for e in mix_out["errors"])
 
     # 已完成后的重复导入不要求重新建立活动调度，也不破坏已接受结果
     done = import_dictionary_results(run_dir, res_path)
@@ -711,13 +714,11 @@ def test_128K科目语义导入需真实调度原包与读写证明且混入按�
     assert cli_main(["status", "--run-dir", str(run_dir)]) == 0
 
 
-def test_128K摘要导入单会话多条不误判且全填不足有提醒不改结果(tmp_path: Path, capsys) -> None:
-    from unittest import mock
-
+def test_128K摘要导入无宿主日志多条不误判且全填不足有提醒不改结果(monkeypatch, tmp_path: Path, capsys) -> None:
     from openpyxl import Workbook
     from scripts.串行上下文调度 import initialize, start_dispatch
-    from tests.互盲合成辅助 import append_session_steps
 
+    monkeypatch.setattr(p, "verify_blind_execution", _forbid_host_session_proof)
     source = tmp_path / "摘要.xlsx"
     wb = Workbook()
     ws = wb.active
@@ -764,38 +765,26 @@ def test_128K摘要导入单会话多条不误判且全填不足有提醒不改�
         for t in tasks[:2]
     ]
     two_path = tmp_path / "摘要两条不足.jsonl"
-    _write_jsonl(two_path, [_json_line(r) for r in two_rows])
-    host_root = tmp_path / "host_sum"
-    append_session_steps(host_root, "S-SUM-ONE", [
-        ("Read", {"file_path": str(packet)}),
-        ("Write", {"file_path": str(two_path), "content": two_path.read_text(encoding="utf-8-sig")}),
+    _write_jsonl(two_path, [
+        _json_line(two_rows[0]), _json_line(two_rows[1]),
+        _json_line(two_rows[0]), _json_line({"task_id": "OUTSIDE-S", "summary": "无", "outcome": "source_insufficient", "spans": []}),
     ])
-    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
-        imported_two = import_summary_results(run_dir, two_path, session_id="S-SUM-ONE")
+    imported_two = import_summary_results(run_dir, two_path)
     assert imported_two["status"] == "AI 未完成", imported_two
-    assert imported_two["missing_ids"] == [tasks[2]["task_id"]]
+    assert imported_two["missing_ids"] == sorted(t["task_id"] for t in tasks[2:])
+    assert any("重复" in e.get("reason", "") for e in imported_two["errors"])
+    assert any(e.get("task_id") == "OUTSIDE-S" for e in imported_two["errors"])
 
-    # 同包部分导入后继续交剩余项不被整包编号误拒，且 --execution-windows 路径可用
-    from cashflow_direct.cli import build_parser
-
-    parsed_win = build_parser().parse_args([
-        "import-summary", "--run-dir", str(run_dir), "--result-path", str(tmp_path / "x.jsonl"),
-        "--execution-windows", json.dumps([{"window_id": "W-EW", "session_id": "S-SUM-EW", "task_ids": [tasks[2]["task_id"]]}]),
-    ])
-    assert parsed_win.execution_windows and parsed_win.session_id is None
-
-    third_row = {"task_id": tasks[2]["task_id"], "summary": tasks[2]["summary"], "outcome": "source_insufficient", "spans": []}
-    third_path = tmp_path / "摘要第三条.jsonl"
-    _write_jsonl(third_path, [_json_line(third_row)])
-    append_session_steps(host_root, "S-SUM-EW", [
-        ("Read", {"file_path": str(packet)}),
-        ("Write", {"file_path": str(third_path), "content": third_path.read_text(encoding="utf-8-sig")}),
-    ])
-    ew_windows = [{"window_id": "W-EW", "session_id": "S-SUM-EW", "project_name": "合成互盲项目", "task_ids": [tasks[2]["task_id"]]}]
-    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
-        imported_third = import_summary_results(run_dir, third_path, execution_windows=ew_windows)
-    assert imported_third["status"] == "摘要语义已导入", imported_third
-    assert imported_third["missing_ids"] == []
+    # 同包部分导入后继续交剩余项：不传 session-id、不查宿主日志也能补齐
+    rest_rows = [
+        {"task_id": t["task_id"], "summary": t["summary"], "outcome": "source_insufficient", "spans": []}
+        for t in tasks[2:]
+    ]
+    rest_path = tmp_path / "摘要剩余.jsonl"
+    _write_jsonl(rest_path, [_json_line(r) for r in rest_rows])
+    imported_rest = import_summary_results(run_dir, rest_path)
+    assert imported_rest["status"] == "摘要语义已导入", imported_rest
+    assert imported_rest["missing_ids"] == []
 
     pre2 = run_preflight([source], ("1000000", "750000", "50000"), tmp_path / "out_s2", context_mode="128K")
     confirm_cash_scope(pre2.run_dir, pre2.recommended_cash_decisions)
@@ -815,16 +804,11 @@ def test_128K摘要导入单会话多条不误判且全填不足有提醒不改�
     ]
     all_path = tmp_path / "摘要全部不足.jsonl"
     _write_jsonl(all_path, [_json_line(r) for r in all_ins])
-    append_session_steps(host_root, "S-SUM-ALL", [
-        ("Read", {"file_path": str(packet2)}),
-        ("Write", {"file_path": str(all_path), "content": all_path.read_text(encoding="utf-8-sig")}),
-    ])
     from cashflow_direct.cli import main as cli_main
 
-    with mock.patch("cashflow_direct.互盲执行证明.default_host_log_root", return_value=host_root):
-        exit_code = cli_main([
-            "import-summary", "--run-dir", str(run2), "--result-path", str(all_path), "--session-id", "S-SUM-ALL",
-        ])
+    exit_code = cli_main([
+        "import-summary", "--run-dir", str(run2), "--result-path", str(all_path),
+    ])
     assert exit_code == 0
     imported_all = json.loads(capsys.readouterr().out)
     assert imported_all["status"] == "摘要语义已导入"

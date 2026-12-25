@@ -51,41 +51,6 @@ def _packet_rows(run_dir: Path, filename: str) -> list[dict]:
     return [json.loads(line) for line in raw.splitlines() if line.strip()]
 
 
-def _make_session_log(
-    host_root: Path,
-    project_name: str,
-    session_id: str,
-    steps: list[tuple[str, dict]],
-) -> Path:
-    project_dir = host_root / project_name
-    project_dir.mkdir(parents=True, exist_ok=True)
-    path = project_dir / f"{session_id}.jsonl"
-    events: list[dict] = []
-    for index, (name, args) in enumerate(steps, start=1):
-        call_id = f"call-{session_id}-{index}"
-        events.append({
-            "sessionId": session_id,
-            "timestamp": 1000 + index * 10,
-            "type": "function_call",
-            "id": call_id,
-            "name": name,
-            "arguments": json.dumps(args, ensure_ascii=False),
-        })
-        events.append({
-            "sessionId": session_id,
-            "timestamp": 1001 + index * 10,
-            "type": "function_call_result",
-            "status": "completed",
-            "callId": call_id,
-            "result": "ok",
-        })
-    path.write_text(
-        "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in events),
-        encoding="utf-8",
-    )
-    return path
-
-
 def _win(window_id: str, session_id: str, task_ids: list[str], project: str = "虚构项目") -> dict:
     return {
         "window_id": window_id,
@@ -186,20 +151,14 @@ def test_无进展重复导入不生成新批号和重复批次文件(tmp_path: 
     assert set((run_dir / "计算留痕数据").glob("AI重发请求_*.jsonl")) == trace_files
 
 
-def test_只读执行证明核验真实读写配对与路径边界(tmp_path: Path, monkeypatch) -> None:
+def test_执行证明核对派发一致性窗口会话与防混轮(tmp_path: Path) -> None:
     from cashflow_direct.互盲执行证明 import verify_blind_execution
 
-    host_root = tmp_path / "projects"
-    monkeypatch.setattr("cashflow_direct.互盲执行证明.default_host_log_root", lambda: host_root)
     packet = tmp_path / "任务包.jsonl"
     packet.write_text('{"task_id":"T-A"}\n', encoding="utf-8-sig")
     result_path = tmp_path / "结果.jsonl"
     row = {"task_id": "T-A", "answer": "相同结论"}
     result_path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
-    _make_session_log(host_root, "项目甲", "S-001", [
-        ("Read", {"file_path": str(packet)}),
-        ("Write", {"file_path": str(result_path), "content": json.dumps(row, ensure_ascii=False)}),
-    ])
     windows = [_win("W-1", "S-001", ["T-A"], "项目甲")]
     proofs = verify_blind_execution(
         task_packets={"T-A": packet},
@@ -217,49 +176,64 @@ def test_只读执行证明核验真实读写配对与路径边界(tmp_path: Pat
     )
     assert escaped["T-A"]["verified"] is False
 
-    mismatch_path = tmp_path / "另一结果.jsonl"
-    mismatch_path.write_text(json.dumps({**row, "answer": "改写"}), encoding="utf-8")
-    mismatch = verify_blind_execution(
+    no_session = verify_blind_execution(
         task_packets={"T-A": packet},
-        result_rows={"T-A": {**row, "answer": "改写"}},
-        result_path=mismatch_path,
-        windows=windows,
+        result_rows={"T-A": row},
+        result_path=result_path,
+        windows=[_win("W-3", "", ["T-A"], "项目甲")],
     )
-    assert mismatch["T-A"]["verified"] is False
+    assert no_session["T-A"]["verified"] is False
+
+    wrong_task_window = verify_blind_execution(
+        task_packets={"T-A": packet},
+        result_rows={"T-A": row},
+        result_path=result_path,
+        windows=[_win("W-4", "S-004", ["T-OTHER"], "项目甲")],
+    )
+    assert wrong_task_window["T-A"]["verified"] is False
+
+    tampered = verify_blind_execution(
+        task_packets={"T-A": packet},
+        result_rows={"T-A": row},
+        result_path=result_path,
+        windows=[_win("W-OTHER", "S-OTHER", ["T-A"], "项目甲")],
+        dispatches=[{"window_id": "W-1", "session_id": "S-001", "task_ids": ["T-A"]}],
+    )
+    assert tampered["T-A"]["verified"] is False
+
+    mixed = verify_blind_execution(
+        task_packets={"T-A": packet, "T-B": packet},
+        result_rows={
+            "T-A": {**row, "component_id": "C1", "review_round": "A"},
+            "T-B": {**row, "task_id": "T-B", "component_id": "C2", "review_round": "B"},
+        },
+        result_path=result_path,
+        windows=[_win("W-1", "S-001", ["T-A", "T-B"], "项目甲")],
+    )
+    assert not mixed["T-A"]["verified"] and not mixed["T-B"]["verified"]
 
 
-def test_有独立来源相同结论可放行同会话换名拒绝且C单独成批(tmp_path: Path, monkeypatch) -> None:
-    host_root_patch = tmp_path / "fake_projects"
-    monkeypatch.setattr("cashflow_direct.互盲执行证明.default_host_log_root", lambda: host_root_patch)
+def test_有独立来源相同结论可放行同会话换名拒绝且C单独成批(tmp_path: Path) -> None:
     run_dir = _start_blind_run(tmp_path, "positive")
     state = p._load_state(run_dir)
     task_a = next(t for t in state["ai_tasks"] if "；独立复核A：" in t["context"])
     task_b = next(t for t in state["ai_tasks"] if "；独立复核B：" in t["context"])
-    manifest = state["ai_batch_manifest"]
-    packet_a = run_dir / "计算留痕数据" / manifest["active_files"][0]
     payload_a = _structured_ai_payload(task_a)
-    host_root = tmp_path / "fake_projects"
     result_a_path = tmp_path / "结果A.jsonl"
     result_b_path = tmp_path / "结果B.jsonl"
     _write_result(result_a_path, [payload_a])
-    _make_session_log(host_root, "项目", "SESS-A", [
-        ("Read", {"file_path": str(packet_a)}),
-        ("Write", {"file_path": str(result_a_path), "content": json.dumps(payload_a, ensure_ascii=False)}),
-    ])
     imported_a = import_ai_results(
         run_dir, result_a_path, strict_rounds=True,
         execution_windows=[_win("WIN-A", "SESS-A", [task_a["task_id"]], "项目")],
     )
     assert imported_a.status == "AI 未完成"
+    assert task_a["task_id"] in {
+        item["task_id"] for item in p._load_state(run_dir)["structured_ai_validation"]["valid_results"]
+    }
 
-    packet_b_name = imported_a.active_batch_files[0]
     payload_b = _structured_ai_payload(task_b)
     payload_b["reviewer_id"] = "另一个不同名字"
     _write_result(result_b_path, [payload_b])
-    _make_session_log(host_root, "项目", "SESS-B", [
-        ("Read", {"file_path": str(run_dir / "计算留痕数据" / packet_b_name)}),
-        ("Write", {"file_path": str(result_b_path), "content": json.dumps(payload_b, ensure_ascii=False)}),
-    ])
     imported_b = import_ai_results(
         run_dir, result_b_path, strict_rounds=True,
         execution_windows=[_win("WIN-B", "SESS-B", [task_b["task_id"]], "项目")],
@@ -274,31 +248,15 @@ def test_有独立来源相同结论可放行同会话换名拒绝且C单独成�
     neg_state = p._load_state(negative_dir)
     neg_a = next(t for t in neg_state["ai_tasks"] if "；独立复核A：" in t["context"])
     neg_b = next(t for t in neg_state["ai_tasks"] if "；独立复核B：" in t["context"])
-    neg_packet_a = negative_dir / "计算留痕数据" / neg_state["ai_batch_manifest"]["active_files"][0]
     neg_a_payload = _structured_ai_payload(neg_a)
     _write_result(result_a_path, [neg_a_payload])
-    _make_session_log(host_root, "项目", "SESS-SAME", [
-        ("Read", {"file_path": str(neg_packet_a)}),
-        ("Write", {"file_path": str(result_a_path), "content": json.dumps(neg_a_payload, ensure_ascii=False)}),
-    ])
     import_ai_results(
         negative_dir, result_a_path, strict_rounds=True,
         execution_windows=[_win("WIN-A1", "SESS-SAME", [neg_a["task_id"]], "项目")],
     )
-    neg_b_manifest = p._load_state(negative_dir)["ai_batch_manifest"]
-    neg_b_packet = negative_dir / "计算留痕数据" / neg_b_manifest["active_files"][0]
     neg_b_payload = _structured_ai_payload(neg_b)
     neg_b_payload["reviewer_id"] = "冒充另一个复核人"
     _write_result(result_b_path, [neg_b_payload])
-    with (host_root / "项目" / "SESS-SAME.jsonl").open("a", encoding="utf-8") as handle:
-        for idx, (name, args) in enumerate([
-            ("Read", {"file_path": str(neg_b_packet)}),
-            ("Write", {"file_path": str(result_b_path), "content": json.dumps(neg_b_payload, ensure_ascii=False)}),
-        ], start=10):
-            cid = f"extra-{idx}"
-            handle.write(json.dumps({"sessionId": "SESS-SAME", "timestamp": idx * 100, "type": "function_call", "id": cid, "name": name, "arguments": json.dumps(args, ensure_ascii=False)}, ensure_ascii=False) + "\n")
-            handle.write(json.dumps({"sessionId": "SESS-SAME", "timestamp": idx * 100 + 1, "type": "function_call_result", "status": "completed", "callId": cid}, ensure_ascii=False) + "\n")
-
     imported_neg_b = import_ai_results(
         negative_dir, result_b_path, strict_rounds=True,
         execution_windows=[_win("WIN-B2", "SESS-SAME", [neg_b["task_id"]], "项目")],
@@ -315,6 +273,23 @@ def test_有独立来源相同结论可放行同会话换名拒绝且C单独成�
                 if f"；独立复核{slot}：" in row["context"]:
                     active_rounds.add(slot)
     assert active_rounds <= {"C"}
+
+    # 同一窗口跨轮混发（换会话也不行）同样拒绝
+    win_neg_dir = _start_blind_run(tmp_path, "negative_window")
+    ws = p._load_state(win_neg_dir)
+    wa = next(t for t in ws["ai_tasks"] if "；独立复核A：" in t["context"])
+    wb = next(t for t in ws["ai_tasks"] if "；独立复核B：" in t["context"])
+    import_ai_results(
+        win_neg_dir, _write_result(tmp_path / "wA.jsonl", [_structured_ai_payload(wa)]), strict_rounds=True,
+        execution_windows=[_win("WIN-SHARED", "SESS-WA", [wa["task_id"]], "项目")],
+    )
+    import_ai_results(
+        win_neg_dir, _write_result(tmp_path / "wB.jsonl", [_structured_ai_payload(wb)]), strict_rounds=True,
+        execution_windows=[_win("WIN-SHARED", "SESS-WB", [wb["task_id"]], "项目")],
+    )
+    assert wb["task_id"] not in {
+        item["task_id"] for item in p._load_state(win_neg_dir)["structured_ai_validation"]["valid_results"]
+    }
 
 
 def test_128K调度绑定运行轮换硬拦截与无进展循环恢复(tmp_path: Path) -> None:

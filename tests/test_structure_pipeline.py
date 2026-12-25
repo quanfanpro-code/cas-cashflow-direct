@@ -272,3 +272,184 @@ def test_confirm_components_cli_accepts_file_inline_and_rejects_non_object(tmp_p
     decisions_file = tmp_path / "结构确认.json"
     decisions_file.write_text(json.dumps(selection2, ensure_ascii=False), encoding="utf-8")
     assert cli_main(["confirm-components", "--run-dir", str(run2), "--decisions", str(decisions_file)]) == 0
+
+
+def test_预检映射问题短状态给出确切文件表名键与decisions(tmp_path):
+    from tests.test_正表汇率与期间漏项 import _preflight_with_candidate_and_balance
+
+    src = tmp_path / "字段待确认.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "序时账"
+    ws.append(["日期", "凭证号", "摘要", "一级科目", "借方", "贷方", "科目名称"])
+    ws.append(["2026-01-01", "记-1", "收货款", "应收账款", None, 100, "客户甲"])
+    ws.append(["2026-01-01", "记-1", "收货款", "银行存款", 100, None, "人民币"])
+    wb.save(src)
+    wb.close()
+
+    pre = p.run_preflight([src], (2_200_000, 1_100_000, 55_000), tmp_path / "out_field")
+    assert pre.status == "waiting_mapping"
+    run = pre.run_dir
+    state = p._load_state(run)
+    assert state["stage"] == "waiting_mapping"
+    fid = state["files"][0]["file_id"]
+    full_key = f"{fid}:序时账:account_name"
+
+    short = p.build_short_progress(state, run)
+    assert short["mapping_decisions_example"] == {full_key: "G"}
+    item = next(i for i in short["mapping_questions"] if i["decision_key"] == full_key)
+    assert item["file"] == "字段待确认.xlsx" and item["sheet"] == "序时账"
+    assert full_key in short["next_step"] and "confirm-mapping --decisions" in short["next_step"]
+    assert "字段待确认.xlsx" in short["next_step"] and "序时账" in short["next_step"]
+    assert "entries" not in short and len(json.dumps(short, ensure_ascii=False)) < 30000
+    p.confirm_mapping(run, short["mapping_decisions_example"])
+
+    legacy = dict(state)
+    legacy["stage"] = "preflight"
+    legacy_short = p.build_short_progress(legacy, run)
+    assert full_key in legacy_short["next_step"] and "confirm-mapping --decisions" in legacy_short["next_step"]
+
+    pre_stmt = _preflight_with_candidate_and_balance(tmp_path)
+    sstate = p._load_state(pre_stmt.run_dir)
+    assert sstate["stage"] == "waiting_mapping"
+    cand = sstate["statement_candidates"][0]
+    skey = f"{cand['file_id']}:statement:{cand['sheet']}"
+    sshort = p.build_short_progress(sstate, pre_stmt.run_dir)
+    sitem = next(i for i in sshort["mapping_questions"] if i["decision_key"] == skey)
+    assert sitem["sheet"] == cand["sheet"] and cand["file"] in str(sitem["file"]) + str(sitem.get("path", ""))
+    assert "use" in sitem["value"] and skey in sshort["next_step"]
+
+
+def test_短状态与分类回执优先结构且与待科目同存不误判(tmp_path, capsys):
+    from cashflow_direct.cli import main as cli_main
+
+    run = start_run(tmp_path)
+    p.run_classification(run)
+    state = p._load_state(run)
+    assert state.get("component_structure_requests")
+
+    st = dict(state)
+    st["stage"] = "waiting_account_mapping"
+    short_acc = p.build_short_progress(st, run)
+    assert "confirm-components" in short_acc["next_step"] and "结构" in short_acc["next_step"]
+    assert "status" in short_acc["next_step"]
+    assert "confirm-account-mapping" not in short_acc["next_step"] and "同步" not in short_acc["next_step"] and "finalize" not in short_acc["next_step"]
+
+    st2 = dict(state)
+    st2["stage"] = "waiting_dictionary"
+    short_dict = p.build_short_progress(st2, run)
+    assert "confirm-components" in short_dict["next_step"] and "status" in short_dict["next_step"]
+    assert "import-dictionary" not in short_dict["next_step"] and "另需" not in short_dict["next_step"]
+
+    structure_pending_ids = {d["component_id"] for d in state["decisions"] if d.get("candidate_status") == "structure_pending"}
+    assert structure_pending_ids
+    expected_human = sum(
+        1 for d in state["decisions"]
+        if not d.get("resolved") and not d.get("excluded")
+        and d["component_id"] not in structure_pending_ids
+        and d.get("decision_action") not in p._AI_PENDING_ACTIONS
+    )
+    short_now = p.build_short_progress(state, run)
+    assert short_now["business_count"] == len(state["decisions"])
+    assert short_now["business_pending_human"] == expected_human
+    if short_now["structure_todo_count"] == 1:
+        t0 = short_now["structure_todos"][0]
+        assert f"{t0['voucher_cash_net_cent'] / 100:.2f}" in short_now["next_step"]
+        assert f"{t0['pending_allocation_cent'] / 100:.2f}" in short_now["next_step"]
+        assert "整张现金净额" in short_now["next_step"] and "元" in short_now["next_step"] and "合计" not in short_now["next_step"]
+
+    assert cli_main(["status", "--run-dir", str(run)]) == 0
+    status_short = json.loads(capsys.readouterr().out)
+    assert "confirm-components" in status_short["next_step"]
+    assert cli_main(["classify", "--run-dir", str(run)]) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert "confirm-components" in receipt["next_step"]
+    assert receipt["next_step"] == p.build_short_progress(p._load_state(run), run)["next_step"]
+
+
+def test_结构待办与agent_plan区分整张现金净额与待配金额(tmp_path, monkeypatch):
+    from cashflow_direct.components import account_key_for_entry
+
+    run = start_run(tmp_path)
+    p.run_classification(run)
+    state = p._load_state(run)
+    seen_vouchers: list[str] = []
+    orig_from_dict = p._entry_from_dict
+
+    def _spy(item):
+        seen_vouchers.append(str(item.get("voucher_key", "")))
+        return orig_from_dict(item)
+
+    monkeypatch.setattr(p, "_entry_from_dict", _spy)
+    short = p.build_short_progress(state, run)
+    monkeypatch.setattr(p, "_entry_from_dict", orig_from_dict)
+    assert short.get("structure_todos")
+    target_vs = {t["voucher_key"] for t in short["structure_todos"]}
+    assert seen_vouchers and set(seen_vouchers) <= target_vs
+
+    scope = p._scope_from_dict(state["cash_scope"])
+    entries = p._standardized_entries_from_state(state)
+    plans_by_v = {str(pl["voucher_key"]): pl for pl in state.get("component_structure_plans", ())}
+    for todo in short["structure_todos"]:
+        vk = todo["voucher_key"]
+        full_net = sum(e.debit_cent - e.credit_cent for e in entries if e.voucher_key == vk and e.account_name and account_key_for_entry(e) in scope.included_keys)
+        pl = plans_by_v.get(vk, {})
+        expected_pending = sum(int(s["amount_cent"]) for s in pl.get("pending_cash_shares", ()))
+        assert todo["voucher_cash_net_cent"] == full_net
+        assert todo["pending_allocation_cent"] == expected_pending
+
+    # 独立凭证两行现金（-600 与 -400），agent_plan 两组分配，reason 误把 -600 当合计
+    rows = (
+        entry(1, "银行存款", -600, "支付维修与办公"),
+        entry(2, "银行存款", -400, "支付维修与办公"),
+        entry(3, "管理费用_维修费", 600, "支付维修"),
+        entry(4, "管理费用_办公费", 400, "支付办公"),
+    )
+    wb = Workbook()
+    ws = wb.active
+    ws.append(["日期", "凭证号", "摘要", "科目名称", "借方金额", "贷方金额"])
+    for r in rows:
+        ws.append(["2026-03-01", "9", r.summary, r.account_name, r.debit_cent / 100, r.credit_cent / 100])
+    path = tmp_path / "双现金凭证.xlsx"
+    wb.save(path)
+    wb.close()
+    run2 = p.run_preflight([path], ("100000", "50000", "5000"), tmp_path / "out2").run_dir
+    s2 = p._load_state(run2)
+    p.confirm_cash_scope(run2, {c["account_key"]: "include" for c in s2["cash_scope_proposal"]["candidates"]})
+    p.supplement_cash_balances(run2, "100", "90", "0", "合成测试余额")
+    p.run_classification(run2)
+    req = p._load_state(run2)["component_structure_requests"][0]
+    vk = req["voucher_key"]
+    cash_rows = [r for r in req["source_entries"] if r["account_name"] == "银行存款"]
+    c1 = next(r["entry_id"] for r in cash_rows if r["debit_cent"] - r["credit_cent"] == -600)
+    c2 = next(r["entry_id"] for r in cash_rows if r["debit_cent"] - r["credit_cent"] == -400)
+    e3 = next(r["entry_id"] for r in req["source_entries"] if r["account_name"] == "管理费用_维修费")
+    e4 = next(r["entry_id"] for r in req["source_entries"] if r["account_name"] == "管理费用_办公费")
+    proposal = {
+        "business_groups": [
+            {"main_entry_ids": [e3], "settlement_entry_ids": [], "cash_shares": [{"entry_id": c1, "amount_cent": -600}]},
+            {"main_entry_ids": [e4], "settlement_entry_ids": [], "cash_shares": [{"entry_id": c2, "amount_cent": -400}]},
+        ],
+        "noncash_groups": [],
+    }
+    res = p.confirm_component_structure(run2, {vk: {"agent_plan": proposal, "reason": "误写：整张合计只有-600"}})
+    after = p._load_state(run2)
+    assert after["component_structure_agent_plans"][vk] == proposal
+    assert sum(a["allocated_cent"] for a in after["source_allocations"]) == -1000
+    basis = after["component_structure_agent_basis"][vk]
+    sys_part = basis.split("业务原因原文")[0]
+    assert "整张现金净额" in sys_part and "-10.00元" in sys_part and "待配金额=0.00元" in sys_part
+    assert "-6.00元" in sys_part and "-4.00元" in sys_part
+    assert "-1000" not in sys_part and "-600" not in sys_part and "单位分" not in sys_part
+    assert "误写：整张合计只有-600" in basis and basis.index("整张现金净额") < basis.rindex("误写：整张合计只有-600")
+    assert "整张现金净额" in res.next_action and "-10.00元" in res.next_action and "-1000" not in res.next_action
+
+    mdir = tmp_path / "multi_s"
+    mdir.mkdir()
+    mrun = start_run(mdir, additional_structure=True)
+    p.run_classification(mrun)
+    mshort = p.build_short_progress(p._load_state(mrun), mrun)
+    assert mshort["structure_todo_count"] >= 2
+    assert mshort["structure_todos"] and "voucher_cash_net_cent" in mshort["structure_todos"][0]
+    assert "整张现金净额" not in mshort["next_step"] and "待分配金额" not in mshort["next_step"]
+    assert "合计" not in mshort["next_step"] and "status" in mshort["next_step"]

@@ -1,7 +1,7 @@
 ﻿"""128K 串行上下文窗口调度外壳。
 
 只管理调度占用、哈希与短状态，不是业务真相：任务完成与否以运行状态、
-SQLite 和原 JSONL 为准。本模块不得导入任何 cashflow_direct 业务模块。
+SQLite 和原 JSONL 为准。除交接按需读取 build_short_progress 外不调用业务计算模块。
 """
 
 from __future__ import annotations
@@ -10,8 +10,11 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
+import sys
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -263,6 +266,157 @@ def _check_manifest_hash(packet: Path, file_sha_map: dict[str, Any]) -> None:
         raise DispatchError(f"原任务文件哈希与当前放行批次不一致：{packet.name}")
 
 
+SEMANTIC_PREFIXES = {"dictionary": "科目语义待判断_", "summary": "摘要语义待判断_"}
+
+
+def _semantic_section(business: dict[str, Any], kind: str) -> dict[str, Any]:
+    section = business.get("account_dictionary" if kind == "dictionary" else "summary_semantics")
+    return section if isinstance(section, dict) else {}
+
+
+def _semantic_ids(business: dict[str, Any], kind: str) -> set[str]:
+    return {
+        str(t["task_id"])
+        for t in _semantic_section(business, kind).get("tasks", ()) or ()
+        if isinstance(t, dict) and t.get("task_id")
+    }
+
+
+def _semantic_kind(business: dict[str, Any], packet: Path, task_ids: Sequence[str]) -> str | None:
+    ids = {str(v) for v in task_ids if str(v)}
+    for kind in ("dictionary", "summary"):
+        known = _semantic_ids(business, kind)
+        if ids and known and ids.issubset(known):
+            return kind
+    ai_ids = {str(t["task_id"]) for t in business.get("ai_tasks", ()) or () if isinstance(t, dict) and t.get("task_id")}
+    if ids and not (ids & ai_ids):
+        for kind, prefix in SEMANTIC_PREFIXES.items():
+            if packet.name.startswith(prefix):
+                return kind
+    return None
+
+
+def _semantic_accepted_ids(section: dict[str, Any], kind: str) -> set[str]:
+    if kind == "dictionary":
+        return {
+            str(v["task_id"]) for v in section.get("valid_results", ()) or ()
+            if isinstance(v, dict) and v.get("task_id")
+        }
+    done = {
+        str(r.get("summary")) for r in section.get("results", ()) or ()
+        if isinstance(r, dict) and r.get("status") in ("agent_complete", "agent_insufficient")
+    }
+    return {
+        str(t["task_id"]) for t in section.get("tasks", ()) or ()
+        if isinstance(t, dict) and t.get("task_id") and str(t.get("summary", "")) in done
+    }
+
+
+def _semantic_missing_acceptance(business: dict[str, Any], kind: str, check_ids: Sequence[str]) -> list[str]:
+    known = _semantic_ids(business, kind)
+    accepted = _semantic_accepted_ids(_semantic_section(business, kind), kind)
+    return [tid for tid in check_ids if tid not in known or tid not in accepted]
+
+
+def _semantic_result_file(run_dir: Path, section: dict[str, Any], check_ids: Sequence[str]) -> Path | None:
+    locations = section.get("import_locations")
+    if not isinstance(locations, dict):
+        return None
+    for tid in check_ids:
+        loc = locations.get(tid)
+        name = Path(str(loc.get("file", "") or "")).name if isinstance(loc, dict) else ""
+        if not name:
+            continue
+        for candidate in (_trace_dir(run_dir) / name, Path(run_dir) / name):
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _active_packet_ids(active: dict[str, Any]) -> list[str]:
+    ids = [str(v) for v in active.get("packet_task_ids", ()) or () if str(v)]
+    if ids:
+        return ids
+    pkt = Path(str(active.get("packet_path", "") or ""))
+    return _packet_task_ids_from_rows(pkt) if pkt.is_file() else []
+
+
+def _check_semantic_packet(run_dir: Path, business: dict[str, Any], kind: str, pkt: Path) -> list[str]:
+    pattern = rf"{re.escape(SEMANTIC_PREFIXES[kind])}第\d+批\.jsonl"
+    if not re.fullmatch(pattern, pkt.name) or pkt.resolve() != (_trace_dir(run_dir) / pkt.name).resolve() or not pkt.is_file():
+        raise DispatchError("指定语义任务包不是留痕目录下对应批次的原始文件（禁止改名、同名异目录或伪造包）")
+    sha_map = _semantic_section(business, kind).get("batch_sha256")
+    sha_map = sha_map if isinstance(sha_map, dict) else {}
+    if sha_map and (pkt.name not in sha_map or sha256_file(pkt) != str(sha_map[pkt.name])):
+        raise DispatchError(f"原语义任务包哈希与当前批次记录不一致或不在批次清单内，文件可能被改动：{pkt.name}")
+    file_ids = _packet_task_ids_from_rows(pkt)
+    if not file_ids or not set(file_ids).issubset(_semantic_ids(business, kind)):
+        raise DispatchError("语义任务包内编号不属于当前语义任务清单，禁止未知编号")
+    return file_ids
+
+
+def _semantic_start_params(
+    run_dir: Path,
+    business: dict[str, Any],
+    tid: str | None,
+    pkt: Path | None,
+) -> tuple[str, Path, list[str], None] | None:
+    if pkt is not None:
+        named_kind = next((k for k, p in SEMANTIC_PREFIXES.items() if pkt.name.startswith(p)), None)
+        kind = named_kind or (
+            _semantic_kind(business, pkt, _packet_task_ids_from_rows(pkt) or ([tid] if tid else []))
+            if pkt.is_file() else None
+        )
+        if kind is None:
+            return None
+        file_ids = _check_semantic_packet(run_dir, business, kind, pkt)
+        accepted = _semantic_accepted_ids(_semantic_section(business, kind), kind)
+        unfinished = [v for v in file_ids if v not in accepted]
+        if not unfinished:
+            raise DispatchError("指定语义任务包内任务均已由程序接收完成，无需重复开始")
+        if tid is not None and tid not in file_ids:
+            raise DispatchError("任务编号不属于指定语义任务包")
+        if tid is not None and tid in accepted:
+            raise DispatchError("指定语义任务编号已由程序接收完成，请开始剩余待办")
+        return tid or unfinished[0], pkt, file_ids, None
+
+    if business.get("component_structure_requests"):
+        raise DispatchError("存在未处理的业务组成结构待办，无显式包时不自动派发语义任务；请先按 status 给出的下一步处理结构待办")
+    kinds = {"waiting_dictionary": ("dictionary", "summary"), "waiting_summary_semantics": ("summary", "dictionary")}.get(
+        str(business.get("stage", "") or ""), (),
+    )
+    for kind in kinds:
+        if business.get("account_dictionary_completed" if kind == "dictionary" else "summary_semantics_completed"):
+            continue
+        section = _semantic_section(business, kind)
+        missing_set = {str(v) for v in section.get("missing_ids", ()) or ()}
+        accepted = _semantic_accepted_ids(section, kind)
+        sha_map = section.get("batch_sha256") if isinstance(section.get("batch_sha256"), dict) else {}
+        prefix = re.escape(SEMANTIC_PREFIXES[kind])
+        names = (
+            sorted(str(n) for n in sha_map if re.fullmatch(rf"{prefix}第\d+批\.jsonl", str(n)))
+            if sha_map
+            else sorted(p.name for p in _trace_dir(run_dir).glob(f"{SEMANTIC_PREFIXES[kind]}第*.jsonl"))
+        )
+        for name in names:
+            candidate = _trace_dir(run_dir) / name
+            if not candidate.is_file():
+                continue
+            file_ids = _check_semantic_packet(run_dir, business, kind, candidate)
+            pending_ids = [v for v in file_ids if v not in accepted and (not missing_set or v in missing_set)]
+            if not pending_ids or (tid is not None and tid not in pending_ids):
+                continue
+            return tid or pending_ids[0], candidate, file_ids, None
+    return None
+
+
+def _new_result_path(run_dir: Path) -> Path:
+    while True:
+        candidate = _trace_dir(run_dir) / f"结果_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}.jsonl"
+        if not candidate.exists():
+            return candidate
+
+
 def _resolve_start_params(
     run_dir: Path,
     business: dict[str, Any],
@@ -274,6 +428,10 @@ def _resolve_start_params(
     manifest = _real_ai_manifest(business)
     tid = str(task_id) if task_id is not None and str(task_id).strip() else None
     pkt = Path(packet) if packet is not None and str(packet).strip() else None
+
+    semantic_params = _semantic_start_params(run_dir, business, tid, pkt)
+    if semantic_params is not None:
+        return semantic_params
 
     if manifest is None:
         if not tid or pkt is None:
@@ -445,7 +603,15 @@ def _auto_complete_active(run_dir: Path, state: dict[str, Any], backup_root: Pat
     if not isinstance(active, dict):
         return None
     business = _business_state(run_dir)
-    result = _find_ai_completion_result(business, active)
+    check_ids = _active_packet_ids(active)
+    kind = _semantic_kind(business, Path(str(active.get("packet_path", "") or "")), check_ids or [str(active.get("task_id", ""))])
+    if kind is not None:
+        ids = check_ids or [str(active["task_id"])]
+        if _semantic_missing_acceptance(business, kind, ids):
+            return None
+        result = _semantic_result_file(run_dir, _semantic_section(business, kind), ids)
+    else:
+        result = _find_ai_completion_result(business, active)
     if result is None:
         return None
     anchor = _trace_dir(run_dir) / "运行状态.json"
@@ -475,7 +641,7 @@ def start_dispatch(
         raise DispatchError("128K调度尚未绑定当前运行run_id，已拦住；请先重新执行初始化绑定当前运行")
     if state["active_dispatch"] is not None:
         if _auto_complete_active(run_dir, state, Path(backup_root)) is None:
-            raise DispatchError("存在活动任务，禁止开始第二个任务")
+            raise DispatchError("存在活动任务，禁止开始第二个任务；若已提交结果，请先确认原 import-* 已接收并登记完成，或按恢复处理")
         business = _business_state(run_dir)
     if int(state.get("controller_dispatch_count", 0)) >= CONTROLLER_DISPATCH_LIMIT:
         raise DispatchError("主控调度次数已达上限，必须先交接轮换后再派发")
@@ -493,6 +659,35 @@ def start_dispatch(
         raise DispatchError("同一任务无进展原样重复或循环派发，已停止；请核对结果、恢复条件或业务进展后再派")
     state["progress_signature"] = progress_sig
     state["recent_fingerprints"] = candidate_recent
+    suggested_result = _new_result_path(run_dir)
+    kind = _semantic_kind(business, packet, packet_ids or [task_id])
+    import_name = (
+        {"dictionary": "import-dictionary", "summary": "import-summary"}.get(kind)
+        or ("import-component-ai" if packet.name.startswith("业务组成") else "import-ai")
+    )
+    runner = Path(__file__).resolve().parent / "run_cashflow_direct.py"
+    run_dir_abs = run_dir.resolve()
+    import_command = f'"{sys.executable}" "{runner}" {import_name} --run-dir "{run_dir_abs}" --result-path "{suggested_result}"'
+    task_ids = list(packet_ids or [task_id]) or [task_id]
+    batch_id = str((manifest or {}).get("batch_id", "") or "")
+    next_step = f"读取原任务包 {packet.name} 并将结果写入未占用的新文件后执行导入命令；被原导入程序接收后才算完成"
+    if import_name == "import-ai":
+        context = next(
+            (str(t.get("context", "")) for t in business.get("ai_tasks", ()) or () if isinstance(t, dict) and str(t.get("task_id")) == str(task_id)),
+            "",
+        )
+        batch_round = next(
+            (str(b.get("round", "") or "") for b in (manifest or {}).get("batches", ()) or () if isinstance(b, dict) and str(b.get("file")) == packet.name),
+            "",
+        )
+        blind_round = batch_round if batch_round in ("A", "B", "C") else _round_label_of(context)
+        if blind_round in ("A", "B", "C"):
+            next_step = (
+                f"当前为互盲{blind_round}轮：主控必须先在实际隔离上下文派发本次任务，再用 record-ai-dispatch 传入真实 --session-id、--window-id "
+                "以及本回执 task_ids、batch_id 绑定真实派发后，写入新结果文件并执行 import_command；没有真实派发不得编造标识"
+            )
+        else:
+            next_step = f"读取原任务包 {packet.name} 并将结果写入未占用的新文件后直接执行 import_command（单次任务无需额外会话凭据）；被原导入程序接收后才算完成"
     active: dict[str, Any] = {
         "task_id": task_id,
         "window_id": window_id,
@@ -502,6 +697,7 @@ def start_dispatch(
         "run_id": bound_run_id,
         "valid_count_at_start": len((business.get("structured_ai_validation") or {}).get("valid_results", ()) or ()),
         "packet_task_ids": list(packet_ids or []),
+        "suggested_result_path": str(suggested_result),
     }
     if manifest is not None and packet_ids is not None:
         active["batch_id"] = str(manifest.get("batch_id", "") or "")
@@ -517,6 +713,11 @@ def start_dispatch(
         "window_id": window_id,
         "controller_dispatch_count": int(state.get("controller_dispatch_count", 0)),
         "rotation_required": int(state.get("controller_dispatch_count", 0)) >= CONTROLLER_DISPATCH_LIMIT,
+        "suggested_result_path": str(suggested_result),
+        "import_command": import_command,
+        "task_ids": task_ids,
+        "batch_id": batch_id,
+        "next_step": next_step,
     }
 
 
@@ -575,6 +776,17 @@ def complete_dispatch(run_dir: Path, task_id: str, result: Path, business_anchor
         raise DispatchError(f"任务编号与活动任务不匹配：{task_id} ≠ {active['task_id']}")
     _check_completion_files(active, Path(result))
     business = _business_state(run_dir)
+    check_ids = _active_packet_ids(active) or [task_id]
+    packet_path = Path(str(active.get("packet_path", "") or ""))
+    semantic_kind = _semantic_kind(business, packet_path, check_ids)
+    if semantic_kind is not None:
+        missing_acc = _semantic_missing_acceptance(business, semantic_kind, check_ids)
+        if missing_acc:
+            raise DispatchError(
+                f"运行状态中本语义包仍有 {len(missing_acc)} 项未获程序接收（如 {missing_acc[:3]}），不能仅凭结果文件登记完成；"
+                "请先执行对应 import-dictionary / import-summary 并确认结果被接受"
+            )
+        return _finish_completion(run_dir, state, task_id, result, business_anchor, backup_root)
     ai_tasks = [t for t in business.get("ai_tasks", ()) if isinstance(t, dict)]
     ai_task_ids = {str(t.get("task_id")) for t in ai_tasks}
     if task_id in ai_task_ids or (business.get("context_mode") == "128K" and ai_task_ids):
@@ -635,18 +847,55 @@ def status(run_dir: Path) -> dict[str, Any]:
 
 
 def handoff(run_dir: Path, backup_root: Path | None = None, run_id: str | None = None) -> dict[str, Any]:
-    """生成新主控窗口的简短续作信息，并重置主控调度计数。"""
+    """生成新主控窗口的简短续作信息，并重置主控调度计数；只含当前包位置、规则与短回执。"""
+    run_dir = Path(run_dir)
     state = _load_128k_state(run_dir)
     changed = _check_run_binding(run_dir, state, run_id)
+    if backup_root is None:
+        backup_root = Path.home() / "BackUp" / run_dir.name
+    completed = _auto_complete_active(run_dir, state, Path(backup_root))
+    if completed is not None:
+        state = completed
+    count = int(state.get("controller_dispatch_count", 0))
+    active = state.get("active_dispatch") if isinstance(state.get("active_dispatch"), dict) else None
+    current = (
+        {
+            "task_id": active.get("task_id"),
+            "packet_path": active.get("packet_path"),
+            "window_id": active.get("window_id"),
+            "suggested_result_path": active.get("suggested_result_path"),
+        }
+        if active
+        else None
+    )
+    business = _business_state(run_dir)
+    stage = str(business.get("stage", "") or "")
+    if current is not None:
+        next_step = f"继续当前活动任务包 {Path(str(current['packet_path'])).name}，经原 import-* 接收后登记完成或开始下一包"
+    else:
+        try:
+            from cashflow_direct.pipeline import build_short_progress
+
+            next_step = str(build_short_progress(business, run_dir).get("next_step") or "")
+        except ImportError:
+            next_step = f"执行主程序 status --run-dir \"{run_dir}\" 查询当前下一步并按其处理"
     info = {
         "context_mode": state["context_mode"],
         "model_binding": state.get("model_binding"),
-        "active_dispatch": state.get("active_dispatch"),
-        "business_anchor": state.get("business_anchor"),
-        "rotation_required": int(state.get("controller_dispatch_count", 0)) >= CONTROLLER_DISPATCH_LIMIT,
+        "rotation_required": count >= CONTROLLER_DISPATCH_LIMIT,
+        "current_packet": current,
+        "rules": [
+            "只处理当前指定的原任务包，不读取或夹带其他批次、前轮意见、答案或拟定结论",
+            "同一时刻只执行一个任务包，由同模型独立会话处理，结果写入未占用的新文件",
+            "须经原 import-* 命令被程序接收才算完成，仅有结果文件不算完成",
+            "科目/摘要语义导入无需 session-id 或读写日志；多轮互盲须先在真实隔离上下文派发并用 record-ai-dispatch 绑定真实会话与窗口标识，短回执不回传答案",
+        ],
+        "short_receipt": {
+            "stage": stage,
+            "controller_dispatch_count": 0,
+            "next_step": next_step,
+        },
     }
-    if backup_root is None:
-        backup_root = Path.home() / "BackUp" / Path(run_dir).name
     if state.get("controller_dispatch_count") or changed:
         state["controller_dispatch_count"] = 0
         _save_state_with_backup(run_dir, state, backup_root)

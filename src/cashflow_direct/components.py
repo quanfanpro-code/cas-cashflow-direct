@@ -1192,6 +1192,7 @@ def build_cashflow_components(
     structure_selection_basis = structure_selection_basis or {}
     structure_agent_plans = structure_agent_plans or {}
     used_agent_plans: set[str] = set()
+    selected_voucher_keys: set[str] = set()
     for voucher_key, voucher_entries in grouped.items():
         single_sided = all(
             entry.source.file_id in single_sided_file_ids for entry in voucher_entries
@@ -1202,6 +1203,7 @@ def build_cashflow_components(
             if entry.account_name and account_key_for_entry(entry) in scope.included_keys
         ]
         if cash_entries:
+            selected_voucher_keys.add(voucher_key)
             if (not single_sided and len(cash_entries) == len(voucher_entries)
                     and sum(row.debit_cent - row.credit_cent for row in cash_entries) == 0):
                 excluded.extend(
@@ -1437,12 +1439,6 @@ def build_cashflow_components(
             continue
         if any(entry.retained_side == "cash" for entry in voucher_entries):
             continue
-        has_excluded_cash_account = any(
-            entry.account_name
-            and _looks_like_cash(entry.account_name)
-            and account_key_for_entry(entry) in scope.excluded_keys
-            for entry in voucher_entries
-        )
         one_sided: list[CashflowComponent] = []
         for entry in voucher_entries:
             named_cash_counterpart = _counterpart_is_included_cash(entry, scope)
@@ -1452,18 +1448,24 @@ def build_cashflow_components(
                 and (entry.flow_amount_cent or entry.debit_cent or entry.credit_cent)
             ):
                 one_sided.append(_build_one_sided(entry))
+        if not one_sided:
+            continue
+        selected_voucher_keys.add(voucher_key)
         components.extend(
             _annotate_voucher_components(
                 voucher_entries, one_sided, suppress_non_cash=single_sided, has_cash_leg=False
             )
         )
+    cash_related_entries = tuple(
+        entry for entry in entries if entry.voucher_key in selected_voucher_keys
+    )
     frozen_components = tuple(components)
     structured_vouchers = {p.voucher_key for p in structure_plans}
     allocations = tuple(explicit_allocations) + _build_source_allocations(
-        entries, tuple(c for c in frozen_components
+        cash_related_entries, tuple(c for c in frozen_components
                        if c.voucher_key not in structured_vouchers), scope)
     # 原项目跟随已确定的现金来源，不参与业务关联或金额分配。
-    entry_by_id = {entry.entry_id: entry for entry in entries}
+    entry_by_id = {entry.entry_id: entry for entry in cash_related_entries}
     cash_items: dict[str, list[str]] = defaultdict(list)
     for allocation in allocations:
         entry = entry_by_id[allocation.entry_id]
@@ -1483,7 +1485,7 @@ def build_cashflow_components(
                 *(("original_item_conflict",) if len(labels) > 1 else ()),
             ))),
         ))
-    checks = _check_counterpart_level1(entries, preserved_components, allocations, scope, excluded)
+    checks = _check_counterpart_level1(cash_related_entries, preserved_components, allocations, scope, excluded)
     mismatch_ids = {key for check in checks if check.status == "不一致" for key in check.component_ids}
     checked_components = tuple(
         replace(component, anomalies=tuple(dict.fromkeys((
