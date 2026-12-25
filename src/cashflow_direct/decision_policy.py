@@ -409,7 +409,6 @@ def route_decision(
     individual_tax_fact_missing: bool = False,
     direction_status: str = "compatible",
     unique_candidate: bool = True,
-    pre_independence_score: int | None = None,
     automatic_change_threshold: int = DEFAULT_AUTOMATIC_CHANGE_SCORE,
     summary_quality: int = 0,
     account_path_quality: int = 0,
@@ -510,7 +509,7 @@ def route_decision(
                 ),
                 forced_check="blank_non_unique",
             )
-    route = route_normal_decision(
+    return route_normal_decision(
         score,
         original_state,
         materiality,
@@ -518,49 +517,3 @@ def route_decision(
         summary_quality=summary_quality,
         account_path_quality=account_path_quality,
     )
-    if pre_independence_score in _ALLOWED_SCORES:
-        baseline_route = route_normal_decision(
-            pre_independence_score,
-            original_state,
-            materiality,
-            automatic_change_threshold,
-            summary_quality=summary_quality,
-            account_path_quality=account_path_quality,
-        )
-        ai_pending = _RULE_REGISTRY.action_group("ai_pending")
-        automatic = _RULE_REGISTRY.action_group("automatic")
-        if has_valid_original:
-            if (
-                baseline_route.action.value in automatic
-                and baseline_route.action is not DecisionAction.AUTOMATIC_CHANGE
-                and (
-                    route.action is DecisionAction.AUTOMATIC_CHANGE
-                    or route.action.value in ai_pending
-                )
-            ) or (
-                baseline_route.action is DecisionAction.AI_REVIEW
-                and route.action in {
-                    DecisionAction.DOUBLE_AI_REVIEW,
-                    DecisionAction.AI_DOUBLE_FOLLOWUP_REVIEW,
-                }
-            ):
-                return baseline_route
-        elif baseline_route.action is DecisionAction.HUMAN_DECISION and route.action.value in ai_pending:
-            return baseline_route
-        elif (
-            baseline_route.action is DecisionAction.DOUBLE_AI_REVIEW
-            and baseline_route.review_policy == "blank_low_majority"
-            and route.action is DecisionAction.AI_REVIEW
-            and route.review_policy
-            in _RULE_REGISTRY.evidence_policy["blank_routing"]["m2_uplift_first_a_policies"]
-        ):
-            first_a_policy = _RULE_REGISTRY.evidence_policy["blank_routing"][
-                "m2_uplift_first_a_policies"
-            ][route.review_policy]
-            return DecisionRoute(
-                DecisionAction.AI_REVIEW,
-                route.allowed_operations,
-                review_policy=first_a_policy,
-                rule_id=route.rule_id,
-            )
-    return route

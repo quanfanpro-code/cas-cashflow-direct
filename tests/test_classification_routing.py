@@ -1112,7 +1112,7 @@ def test_blank_m1_non_unique_45_routes_to_single_review_not_auto_fill() -> None:
     assert len(result.ai_tasks) == 1
 
 
-def test_valid_original_not_newly_reviewed_only_because_independence_uplifts_score() -> None:
+def test_valid_original_independence_flag_uses_final_score_route() -> None:
     plain_component = cashflow_component(
         "支付设备维修款",
         -500,
@@ -1137,10 +1137,9 @@ def test_valid_original_not_newly_reviewed_only_because_independence_uplifts_sco
         (plain_component,), (decision,), THRESHOLDS
     )
 
-    assert result.decisions[0].decision_action == "automatic_keep"
-    assert result.decisions[0].system_item_id == "CFO-07"
-    assert result.ai_tasks == ()
-    assert ordinary.decisions[0].decision_action == "ai_review"
+    assert result.decisions[0].decision_action == ordinary.decisions[0].decision_action == "ai_review"
+    assert result.decisions[0].ai_review_policy == ordinary.decisions[0].ai_review_policy
+    assert len(result.ai_tasks) == len(ordinary.ai_tasks) == 1
 
 
 def test_m0_low_bare_routing_is_system_fallback_and_high_incompatible_never_fills_reverse() -> None:
@@ -1190,7 +1189,45 @@ def test_m0_low_bare_routing_is_system_fallback_and_high_incompatible_never_fill
     assert by_id["M0-REVERSE"].evidence_score == 70
 
 
-def test_uplifted_blank_m2_first_a_followups_never_exceed_old_double_plus_c_limit() -> None:
+@pytest.mark.parametrize(
+    ("score", "review_policy"),
+    [(70, "blank_70_single"), (90, "blank_90_single")],
+)
+def test_blank_m2_new_tasks_use_single_policy_regardless_of_pairing_flag(
+    score: int, review_policy: str
+) -> None:
+    plain_component = cashflow_component(
+        "支付设备款购建生产线",
+        -5_000,
+        ("在建工程_生产线设备",),
+        original_item_text="",
+        component_id="BLANK-M2-NEW",
+    )
+    restored_component = replace(plain_component, pairing_independence_restored=True)
+    decision = replace(
+        _decision("BLANK-M2-NEW", score=score, state="blank", candidate="CFO-04"),
+        candidate_item_ids=("CFO-04",),
+        normal_direction="outflow",
+        summary_quality=25,
+        account_path_quality=45,
+        sources_independent=True,
+    )
+
+    result = route_classification_decisions(
+        (restored_component,), (decision,), THRESHOLDS
+    )
+    ordinary = route_classification_decisions(
+        (plain_component,), (decision,), THRESHOLDS
+    )
+
+    assert result.decisions[0].decision_action == ordinary.decisions[0].decision_action == "ai_review"
+    assert result.decisions[0].ai_review_policy == review_policy
+    assert len(result.ai_tasks) == len(ordinary.ai_tasks) == 1
+    assert result.ai_tasks[0].task_id == ordinary.ai_tasks[0].task_id
+    assert "；独立复核" not in result.ai_tasks[0].context
+
+
+def test_legacy_blank_first_a_followups_never_exceed_old_double_plus_c_limit() -> None:
     import cashflow_direct.pipeline as pipeline_module
     from cashflow_direct.decision_policy import EvidenceQuality
     from cashflow_direct.ai_review import (
@@ -1200,43 +1237,34 @@ def test_uplifted_blank_m2_first_a_followups_never_exceed_old_double_plus_c_limi
         resolve_structured_ai_results,
     )
 
-    component = replace(
-        cashflow_component(
-            "支付设备款购建生产线",
-            -5_000,
-            ("在建工程_生产线设备",),
-            original_item_text="",
-            component_id="UPLIFT-M2",
-        ),
-        pairing_independence_restored=True,
+    component = cashflow_component(
+        "支付设备款购建生产线",
+        -5_000,
+        ("在建工程_生产线设备",),
+        original_item_text="",
+        component_id="LEGACY-M2",
     )
-    decision = replace(
-        _decision("UPLIFT-M2", score=70, state="blank", candidate="CFO-04"),
+    legacy_decision = replace(
+        _decision("LEGACY-M2", score=70, state="blank", candidate="CFO-04"),
         candidate_item_ids=("CFO-04",),
         normal_direction="outflow",
         summary_quality=25,
         account_path_quality=45,
         sources_independent=True,
+        decision_action="ai_review",
+        ai_review_policy="blank_70_first_a",
+        materiality_level="M2",
     )
-    restored_component = replace(component, pairing_independence_restored=True)
-    routed = route_classification_decisions(
-        (restored_component,), (decision,), THRESHOLDS
-    )
+    legacy_decisions = (legacy_decision,)
+    legacy_tasks = build_blind_ai_tasks(component, legacy_decision, ("A",))
 
-    assert len(routed.ai_tasks) == 1
-    assert "；独立复核A：" in routed.ai_tasks[0].context
-    assert routed.ai_tasks[0].task_id == build_blind_ai_tasks(
-        restored_component, routed.decisions[0], ("A",)
-    )[0].task_id
-    native_plain = route_classification_decisions(
-        (replace(component, pairing_independence_restored=False),), (decision,), THRESHOLDS
-    )
-    assert native_plain.ai_tasks[0].context.find("；独立复核") == -1
+    assert len(legacy_tasks) == 1
+    assert "；独立复核A：" in legacy_tasks[0].context
 
     def vote(task_id: str, item_id: str, *, strong: bool, direction: str = "compatible"):
         return StructuredAIResult(
             task_id=task_id,
-            component_id="UPLIFT-M2",
+            component_id="LEGACY-M2",
             summary=AISourceReview(
                 item_id, EvidenceQuality.STRONG if strong else EvidenceQuality.WEAK,
                 "支付设备款购建生产线", ("action:支付设备款",), False,
@@ -1254,24 +1282,24 @@ def test_uplifted_blank_m2_first_a_followups_never_exceed_old_double_plus_c_limi
             review_round="A" if task_id.endswith(("A", "single")) else "B",
         )
 
-    task_a = routed.ai_tasks[0]
+    task_a = legacy_tasks[0]
     one_pass = resolve_structured_ai_results(
-        routed.decisions, (task_a,), (vote(task_a.task_id, "CFO-04", strong=True),),
+        legacy_decisions, (task_a,), (vote(task_a.task_id, "CFO-04", strong=True),),
         {"CFO-04": "购买商品、接受劳务支付的现金"}, {"CFO-04": "outflow"},
     )
     assert one_pass[0].resolved is True and one_pass[0].decision_action == "automatic_fill"
     assert pipeline_module._build_pending_ai_followups(
-        one_pass, (restored_component,), routed.ai_tasks, ()
+        one_pass, (component,), legacy_tasks, ()
     ) == ()
 
     weak_a_same_dir = replace(vote(task_a.task_id, "CFO-04", strong=False), review_round="A")
     failed_a = resolve_structured_ai_results(
-        routed.decisions, (task_a,), (weak_a_same_dir,),
+        legacy_decisions, (task_a,), (weak_a_same_dir,),
         {"CFO-04": "购买商品、接受劳务支付的现金"}, {"CFO-04": "outflow"},
     )
     assert failed_a[0].decision_action == "double_ai_review"
     only_b = pipeline_module._build_pending_ai_followups(
-        failed_a, (restored_component,), routed.ai_tasks, ()
+        failed_a, (component,), legacy_tasks, ()
     )
     assert len(only_b) == 1
     assert "；独立复核B：" in only_b[0].context
@@ -1290,7 +1318,7 @@ def test_uplifted_blank_m2_first_a_followups_never_exceed_old_double_plus_c_limi
     )
     assert after_ab[0].decision_action == "ai_third_review"
     only_c = pipeline_module._build_pending_ai_followups(
-        after_ab, (restored_component,), (*routed.ai_tasks, *only_b), ()
+        after_ab, (component,), (*legacy_tasks, *only_b), ()
     )
     assert len(only_c) == 1
     assert "；独立复核C：" in only_c[0].context

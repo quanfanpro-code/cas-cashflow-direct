@@ -401,15 +401,15 @@ def test_blank_or_unstandardizable_original_item_uses_the_second_action_table(
 
 
 @pytest.mark.parametrize(
-    ("level", "score", "expected_action", "expected_policy", "ordinary_action"),
+    ("level", "score", "expected_action"),
     [
-        ("M0", 90, "automatic_keep", "", "automatic_change"),
-        ("M1", 70, "automatic_keep", "", "ai_review"),
-        ("M2", 70, "ai_review", "valid_original_retention", "double_ai_review"),
+        ("M0", 70, "automatic_change"),
+        ("M1", 70, "ai_review"),
+        ("M2", 70, "double_ai_review"),
     ],
 )
-def test_uplifted_valid_original_uses_old_single_source_cap(
-    level: str, score: int, expected_action: str, expected_policy: str, ordinary_action: str
+def test_final_score_valid_original_uses_normal_route_without_score_cap(
+    level: str, score: int, expected_action: str
 ) -> None:
     policy = _policy()
     route = policy.route_decision(
@@ -419,9 +419,8 @@ def test_uplifted_valid_original_uses_old_single_source_cap(
         automatic_change_threshold=70,
         summary_quality=25,
         account_path_quality=45,
-        pre_independence_score=45,
     )
-    ordinary = policy.route_decision(
+    normal = policy.route_normal_decision(
         score,
         policy.OriginalItemState.CONFLICTS,
         policy.MaterialityLevel(level),
@@ -430,34 +429,27 @@ def test_uplifted_valid_original_uses_old_single_source_cap(
         account_path_quality=45,
     )
 
+    assert route == normal
     assert route.action.value == expected_action
-    assert route.review_policy == expected_policy
-    assert policy.DecisionOperation.CHANGE not in route.allowed_operations
-    assert ordinary.action.value == ordinary_action
+    assert route.allowed_operations == normal.allowed_operations
+    assert policy.DecisionOperation.CHANGE in route.allowed_operations
 
 
-def test_uplifted_blank_m3_and_m2_caps_keep_human_or_first_a_flow() -> None:
+def test_final_score_blank_m3_and_m2_use_normal_routes() -> None:
     policy = _policy()
     m3 = policy.route_decision(
-        90, policy.OriginalItemState.BLANK, policy.MaterialityLevel.M3,
-        pre_independence_score=45,
-    )
-    m3_ordinary = policy.route_decision(
         90, policy.OriginalItemState.BLANK, policy.MaterialityLevel.M3,
     )
     m2_70 = policy.route_decision(
         70, policy.OriginalItemState.BLANK, policy.MaterialityLevel.M2,
-        pre_independence_score=45,
     )
     m2_90 = policy.route_decision(
         90, policy.OriginalItemState.BLANK, policy.MaterialityLevel.M2,
-        pre_independence_score=45,
     )
 
-    assert m3.action.value == "human_decision"
-    assert m3_ordinary.action.value == "ai_review"
-    assert (m2_70.action.value, m2_70.review_policy) == ("ai_review", "blank_70_first_a")
-    assert (m2_90.action.value, m2_90.review_policy) == ("ai_review", "blank_90_first_a")
+    assert (m3.action.value, m3.review_policy) == ("ai_review", "blank_90_single")
+    assert (m2_70.action.value, m2_70.review_policy) == ("ai_review", "blank_70_single")
+    assert (m2_90.action.value, m2_90.review_policy) == ("ai_review", "blank_90_single")
 
 
 def test_blank_low_system_and_review_policy_labels() -> None:

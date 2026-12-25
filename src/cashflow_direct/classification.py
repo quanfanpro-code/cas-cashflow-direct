@@ -48,9 +48,6 @@ _AUTOMATIC_ACTIONS = frozenset(
     for value in _REG.action_group("automatic")
 )
 _SYSTEM_LOW_POLICY = str(_REG.evidence_policy["fallback"]["system_low_policy"])
-_BLANK_FIRST_A_POLICIES = frozenset(
-    _REG.evidence_policy["blank_routing"]["m2_uplift_first_a_policies"].values()
-)
 
 
 @dataclass(frozen=True, slots=True)
@@ -530,7 +527,6 @@ def route_classification_decisions(
 ) -> ClassificationRoutingResult:
     from cashflow_direct.ai_review import (
         build_ai_task,
-        build_blind_ai_tasks,
         company_note_applies,
         company_note_is_active,
     )
@@ -653,15 +649,6 @@ def route_classification_decisions(
                 decision.system_item_id
                 and len(set(decision.candidate_item_ids or (decision.system_item_id,))) == 1
             ),
-            pre_independence_score=(
-                max(decision.summary_quality, decision.account_path_quality)
-                if component.pairing_independence_restored
-                and not decision.source_conflict
-                and decision.evidence_score is not None
-                and decision.evidence_score
-                > max(decision.summary_quality, decision.account_path_quality)
-                else None
-            ),
             automatic_change_threshold=automatic_change_threshold,
             summary_quality=decision.summary_quality,
             account_path_quality=decision.account_path_quality,
@@ -763,17 +750,12 @@ def route_classification_decisions(
                 ),
             )
             if route.action is DecisionAction.AI_REVIEW:
-                if route.review_policy in _BLANK_FIRST_A_POLICIES:
-                    tasks.extend(
-                        build_blind_ai_tasks(component, task_decision, ("A",), company_notes)
+                tasks.append(
+                    replace(
+                        build_ai_task(component, task_decision, company_notes),
+                        open_candidate_sources=open_sources,
                     )
-                else:
-                    tasks.append(
-                        replace(
-                            build_ai_task(component, task_decision, company_notes),
-                            open_candidate_sources=open_sources,
-                        )
-                    )
+                )
             else:
                 base = build_ai_task(component, task_decision, company_notes)
                 for slot in ("A", "B"):
