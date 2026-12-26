@@ -6,7 +6,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from cashflow_direct.account_dictionary import score_dictionary_hits
+from cashflow_direct.account_dictionary import (
+    contradictions_for_account,
+    score_dictionary_hits,
+)
 from cashflow_direct.evidence import (
     SOURCE_ACCOUNT_PATH,
     SOURCE_SUMMARY,
@@ -16,6 +19,8 @@ from cashflow_direct.evidence import (
 from cashflow_direct.decision_policy import (
     DEFAULT_AUTOMATIC_CHANGE_SCORE,
     DecisionAction,
+    DecisionOperation,
+    DecisionRoute,
     MaterialityLevel,
     OriginalItemState,
     route_decision,
@@ -23,6 +28,7 @@ from cashflow_direct.decision_policy import (
 from cashflow_direct.blank_original_fallback import apply_blank_original_fallback
 from cashflow_direct.consistency import find_consistency_groups
 from cashflow_direct.components import ComponentSourceAllocation
+from cashflow_direct.component_structure import structure_word_layers
 from cashflow_direct.materiality import (
     MaterialityAssessment,
     MaterialityRecord,
@@ -30,11 +36,16 @@ from cashflow_direct.materiality import (
 )
 from cashflow_direct.models import CashflowComponent, ClassificationDecision
 from cashflow_direct.money import stable_id
-from cashflow_direct.rule_registry import default_rule_registry, load_rule_registry
+from cashflow_direct.rule_registry import (
+    default_rule_registry,
+    dictionary_matching_enabled,
+    load_rule_registry,
+)
 from cashflow_direct.summary_semantics import SummarySemanticResult
 from cashflow_direct.vat_companion import (
     apply_vat_companion_relations,
     build_vat_companion_relations,
+    is_vat_account_path,
 )
 
 # 来源中文名映射（用于 reason 展示，最终 xlsx 人类可读列一律中文）
@@ -48,6 +59,16 @@ _AUTOMATIC_ACTIONS = frozenset(
     for value in _REG.action_group("automatic")
 )
 _SYSTEM_LOW_POLICY = str(_REG.evidence_policy["fallback"]["system_low_policy"])
+_NEGATION_EXPRESSIONS = tuple(
+    str(value)
+    for value in _REG.summary_semantics.get("negation_matching", {}).get("expressions", ())
+    if value
+)
+_ACCOUNT_NEGATION_PREFIXES = tuple(
+    str(value)
+    for value in _REG.account_semantics.get("negation_matching", {}).get("prefixes", ())
+    if value
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -184,7 +205,7 @@ def standardize_flow_item(value: str, rules: RulePack) -> StatementItem | None:
     return rules.item_by_id.get(alias_id)
 
 
-def classify_component(
+def _classify_component_base(
     component: CashflowComponent,
     rules: RulePack,
     dictionary: object | None = None,
@@ -254,6 +275,7 @@ def classify_component(
     if summary_semantics is None or component.summary not in summary_semantics:
         raise RuntimeError("摘要语义尚未完成，不能进入现金流分类")
     summary_result = summary_semantics[component.summary]
+    individual_tax_fact_missing = _semantic_individual_tax_fact_missing(component, summary_result, dictionary)
     path_scores = (
         list(score_dictionary_hits(evidence_component, dictionary))
         if dictionary is not None
@@ -266,11 +288,7 @@ def classify_component(
     non_vat_path_candidates = {
         candidate_id
         for score in dictionary_scores
-        if not any(
-            term in account
-            for account in score.account_hits
-            for term in ("进项税", "销项税")
-        )
+        if not any(is_vat_account_path(account) for account in score.account_hits)
         for candidate_id in (score.candidate_item_ids or (score.item_id,))
         if candidate_id
     }
@@ -293,6 +311,7 @@ def classify_component(
             account_path_candidate_item_ids=(),
             original_item_state=pending_original_state,
             summary_quality=summary_result.quality.value,
+            individual_tax_fact_missing=individual_tax_fact_missing,
             candidate_status="no_candidate",
             original_standard_item_id="" if exact_item is None else exact_item.item_id,
         )
@@ -322,6 +341,7 @@ def classify_component(
             summary_candidate_item_ids=(),
             account_path_candidate_item_ids=(),
             original_item_state=pending_original_state,
+            individual_tax_fact_missing=individual_tax_fact_missing,
             candidate_status="no_candidate",
             original_standard_item_id="" if exact_item is None else exact_item.item_id,
         )
@@ -351,6 +371,7 @@ def classify_component(
             sources_independent=agg.sources_independent,
             source_conflict=False,
             business_conflict=path_business_conflict,
+            individual_tax_fact_missing=individual_tax_fact_missing,
             candidate_status="ambiguous",
             original_standard_item_id="" if exact_item is None else exact_item.item_id,
         )
@@ -441,6 +462,7 @@ def classify_component(
             business_conflict=path_business_conflict,
             business_object=business_object,
             purpose=purpose,
+            individual_tax_fact_missing=individual_tax_fact_missing,
             candidate_status="source_conflict",
             original_standard_item_id="" if exact_item is None else exact_item.item_id,
         )
@@ -478,9 +500,35 @@ def classify_component(
         business_conflict=path_business_conflict,
         business_object=business_object,
         purpose=purpose,
+        individual_tax_fact_missing=individual_tax_fact_missing,
         candidate_status="available",
         original_standard_item_id="" if exact_item is None else exact_item.item_id,
     )
+
+
+def classify_component(
+    component: CashflowComponent,
+    rules: RulePack,
+    dictionary: object | None = None,
+    summary_semantics: Mapping[str, SummarySemanticResult] | None = None,
+    trace_scores: Mapping[str, Sequence[RuleScore]] | None = None,
+) -> ClassificationDecision:
+    decision = _classify_component_base(
+        component, rules, dictionary, summary_semantics, trace_scores
+    )
+    if (
+        dictionary is None
+        or decision.excluded
+        or decision.candidate_status in {"structure_pending", "invalid_input"}
+        or not component.counterpart_accounts
+    ):
+        return decision
+    notes: list[str] = []
+    for account in component.counterpart_accounts:
+        for text in contradictions_for_account(dictionary, account):
+            if text and text not in notes:
+                notes.append(text)
+    return replace(decision, account_contradictions=tuple(notes)) if notes else decision
 
 
 def classify_all(
@@ -496,25 +544,114 @@ def classify_all(
     )
 
 
-def _is_unknown_service_individual_tax(component: CashflowComponent) -> bool:
-    text = "|".join(
-        (component.summary, *component.counterpart_accounts)
+def _contains_non_negated_word(text: str, term: str, expressions: Sequence[str] = _NEGATION_EXPRESSIONS) -> bool:
+    start = text.find(term)
+    while start != -1:
+        clause_start = max(
+            (text.rfind(token, 0, start) for token in ("，", ",", "。", "；", ";")),
+            default=-1,
+        ) + 1
+        before = text[clause_start:start]
+        negated = False
+        for expr in expressions:
+            pos = before.rfind(expr)
+            if pos == -1:
+                continue
+            gap = len(before) - (pos + len(expr))
+            limit = 0 if len(expr) == 1 else 3
+            if gap <= limit:
+                negated = True
+                break
+        if not negated:
+            return True
+        start = text.find(term, start + 1)
+    return False
+
+
+def _contains_account_term(text: str, term: str, prefixes: Sequence[str]) -> bool:
+    normalized = text.replace(" ", "")
+    start = normalized.find(term)
+    while start != -1:
+        window = normalized[max(0, start - 3) : start]
+        if not any(p and window.endswith(p) for p in prefixes):
+            return True
+        start = normalized.find(term, start + 1)
+    return False
+
+
+_TAX_SUMMARY_OBJECT_VALUES = frozenset({"staff_individual_tax", "employee_individual_tax", "shareholder_individual_tax"})
+_TAX_SERVICE_OBJECT_VALUES = frozenset({
+    "employee_individual_tax", "staff_compensation", "shareholder_individual_tax",
+    "employee_tax_service", "shareholder_tax_service", "employee", "shareholder",
+})
+
+
+def _semantic_individual_tax_fact_missing(
+    component: CashflowComponent,
+    summary_result: SummarySemanticResult,
+    dictionary: object | None,
+) -> bool:
+    has_tax = any(
+        span.slot == "business_object" and span.value in _TAX_SUMMARY_OBJECT_VALUES
+        for span in summary_result.spans
     )
-    if not ("个税" in text or "个人所得税" in text):
-        return False
-    return not any(
-        term in text
-        for term in (
-            "工资",
-            "薪酬",
-            "职工",
-            "员工",
-            "奖金",
-            "分红",
-            "股利",
-            "劳务报酬",
+    has_object = any(
+        span.slot in {"business_object", "attribute", "counterparty_role"}
+        and span.value in _TAX_SERVICE_OBJECT_VALUES
+        for span in summary_result.spans
+    )
+    concepts = {
+        fact.removeprefix("account_concept:")
+        for entry in getattr(dictionary, "entries", ())
+        if entry.account in component.counterpart_accounts
+        for fact in entry.classification_facts
+        if fact.startswith("account_concept:")
+    }
+    has_tax = has_tax or "individual_tax" in concepts
+    has_object = has_object or "staff_cost" in concepts
+    if not dictionary_matching_enabled():
+        layers = structure_word_layers()
+        a_tax = tuple(layers["account"].get("individual_tax_terms", ()))
+        a_obj = tuple(layers["account"].get("individual_tax_object_terms", ()))
+        has_tax = has_tax or any(
+            _contains_account_term(account, term, _ACCOUNT_NEGATION_PREFIXES)
+            for account in component.counterpart_accounts
+            for term in a_tax
         )
+        has_object = has_object or any(
+            _contains_account_term(account, term, _ACCOUNT_NEGATION_PREFIXES)
+            for account in component.counterpart_accounts
+            for term in a_obj
+        )
+    return has_tax and not has_object
+
+def _is_unknown_service_individual_tax(component: CashflowComponent) -> bool:
+    if not dictionary_matching_enabled():
+        return False
+    layers = structure_word_layers()
+    s_tax = tuple(layers["summary"].get("individual_tax_terms", ()))
+    s_obj = tuple(layers["summary"].get("individual_tax_object_terms", ()))
+    a_tax = tuple(layers["account"].get("individual_tax_terms", ()))
+    a_obj = tuple(layers["account"].get("individual_tax_object_terms", ()))
+    if not (s_tax or s_obj or a_tax or a_obj):
+        return False
+    has_tax = any(
+        _contains_non_negated_word(component.summary, term, _NEGATION_EXPRESSIONS) for term in s_tax
+    ) or any(
+        _contains_account_term(account, term, _ACCOUNT_NEGATION_PREFIXES)
+        for account in component.counterpart_accounts
+        for term in a_tax
     )
+    if not has_tax:
+        return False
+    has_object = any(
+        _contains_non_negated_word(component.summary, term, _NEGATION_EXPRESSIONS) for term in s_obj
+    ) or any(
+        _contains_account_term(account, term, _ACCOUNT_NEGATION_PREFIXES)
+        for account in component.counterpart_accounts
+        for term in a_obj
+    )
+    return not has_object
 
 
 def route_classification_decisions(
@@ -577,14 +714,14 @@ def route_classification_decisions(
             or {"summary_empty", "account_path_empty", "account_path_invalid"}
             .intersection(component.anomalies)
         )
-        individual_tax_fact_missing = _is_unknown_service_individual_tax(component)
+        individual_tax_fact_missing = bool(
+            decision.individual_tax_fact_missing or _is_unknown_service_individual_tax(component)
+        )
         has_vat_path = any(
-            any(term in account for term in ("进项税", "销项税"))
-            for account in component.counterpart_accounts
+            is_vat_account_path(account) for account in component.counterpart_accounts
         )
         has_non_vat_path = any(
-            not any(term in account for term in ("进项税", "销项税"))
-            for account in component.counterpart_accounts
+            not is_vat_account_path(account) for account in component.counterpart_accounts
         )
         vat_base_missing = has_vat_path and not has_non_vat_path
         applicable_company_notes = tuple(
@@ -599,25 +736,7 @@ def route_classification_decisions(
             or str(note.get("内容", "")).strip()
             for note in applicable_company_notes
         }
-        invalid_company_rule = any(
-            not company_note_applies(
-                note, component.summary, component.counterpart_accounts
-            )
-            and company_note_applies(
-                {
-                    **note,
-                    "状态": "采用",
-                    "适用完整路径": (),
-                    "适用标准一级科目": (),
-                    "适用中间层级": (),
-                    "适用末级明细": (),
-                },
-                component.summary,
-                component.counterpart_accounts,
-            )
-            for note in company_notes
-        )
-        company_rule_conflict = len(company_rule_outcomes) > 1 or invalid_company_rule
+        company_rule_conflict = len(company_rule_outcomes) > 1
         net_item_facts_missing = bool(
             decision.system_item_id in {"CFI-03", "CFI-04", "CFI-08"}
             and not any(
@@ -633,32 +752,46 @@ def route_classification_decisions(
             getattr(decision, "business_conflict", False)
         )
         routing_level = assessment.single_level
-        route = route_decision(
-            score=decision.evidence_score,
-            original_state=original_state,
-            materiality=MaterialityLevel(routing_level.value),
-            invalid_input=invalid_input,
-            company_rule_conflict=company_rule_conflict,
-            vat_base_missing=vat_base_missing,
-            net_item_facts_missing=net_item_facts_missing,
-            individual_tax_fact_missing=individual_tax_fact_missing,
-            source_conflict=decision.source_conflict,
-            business_conflict=business_conflict,
-            direction_status=direction_status,
-            unique_candidate=bool(
-                decision.system_item_id
-                and len(set(decision.candidate_item_ids or (decision.system_item_id,))) == 1
-            ),
-            automatic_change_threshold=automatic_change_threshold,
-            summary_quality=decision.summary_quality,
-            account_path_quality=decision.account_path_quality,
-        )
+        if decision.account_contradictions:
+            route = DecisionRoute(
+                DecisionAction.HUMAN_DECISION,
+                frozenset(),
+                forced_check="account_nature_conflict",
+                rule_id="POLICY-ACCOUNT-NATURE-CONTRADICTION",
+            )
+        else:
+            route = route_decision(
+                score=decision.evidence_score,
+                original_state=original_state,
+                materiality=MaterialityLevel(routing_level.value),
+                invalid_input=invalid_input,
+                company_rule_conflict=company_rule_conflict,
+                vat_base_missing=vat_base_missing,
+                net_item_facts_missing=net_item_facts_missing,
+                individual_tax_fact_missing=individual_tax_fact_missing,
+                source_conflict=decision.source_conflict,
+                business_conflict=business_conflict,
+                direction_status=direction_status,
+                unique_candidate=bool(
+                    decision.system_item_id
+                    and len(set(decision.candidate_item_ids or (decision.system_item_id,))) == 1
+                ),
+                automatic_change_threshold=automatic_change_threshold,
+                summary_quality=decision.summary_quality,
+                account_path_quality=decision.account_path_quality,
+            )
         is_automatic = route.action in automatic_actions
         low_blank_for_fallback = (
             original_state in {OriginalItemState.BLANK, OriginalItemState.UNSTANDARDIZABLE}
             and assessment.single_level in {MaterialityLevel.M0, MaterialityLevel.M1}
         )
-        if company_rule_conflict:
+        if decision.account_contradictions:
+            route_reason = (
+                f"{decision.reason}；重大异常（上下级科目业务性质矛盾）："
+                + "；".join(decision.account_contradictions)
+                + "。必须向用户说明完整路径及矛盾所在，由用户决定；不得自动填列、沿用或改列，也不得交模型代决"
+            )
+        elif company_rule_conflict:
             route_reason = (
                 f"{decision.reason}；同一业务同时命中相互冲突的公司规则，"
                 + (

@@ -1,13 +1,14 @@
 ﻿from __future__ import annotations
 
 import hashlib
+import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
 from cashflow_direct.decision_policy import EvidenceQuality
-from cashflow_direct.rule_registry import load_rule_registry
+from cashflow_direct.rule_registry import dictionary_matching_enabled, load_rule_registry
 
 
 _LEXICON_SECTIONS = (
@@ -40,6 +41,7 @@ class SummarySpan:
     start: int
     end: int
     source: str = "rule"
+    value: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,7 +66,7 @@ class _Fact:
     source: str = "rule"
 
     def public(self) -> SummarySpan:
-        return SummarySpan(self.slot, self.text, self.start, self.end, self.source)
+        return SummarySpan(self.slot, self.text, self.start, self.end, self.source, self.value)
 
 
 def load_summary_rules(project_root: Path) -> dict[str, object]:
@@ -90,7 +92,14 @@ def load_summary_rules(project_root: Path) -> dict[str, object]:
     }
     if covered != leaf_ids:
         raise ValueError("摘要语义候选组合规则必须完整覆盖22个正表叶子项目")
-    return rules
+    result = dict(rules)
+    result["keyword_matching_enabled"] = dictionary_matching_enabled()
+    return result
+
+
+def _keyword_matching_enabled(rules: Mapping[str, object]) -> bool:
+    marker = rules.get("keyword_matching_enabled")
+    return dictionary_matching_enabled() if marker is None else bool(marker)
 
 
 def _overlaps(start: int, end: int, occupied: Sequence[tuple[int, int]]) -> bool:
@@ -203,6 +212,8 @@ def _lexicon_facts(
     lexicons = rules["lexicons"]
     for section in _LEXICON_SECTIONS:
         for entry in lexicons[section]:
+            if entry.get("slot") == "negation":
+                continue
             slot = entry["slot"]
             value = entry["value"]
             for term in entry.get("terms", []):
@@ -414,12 +425,126 @@ def _normalize_nested_actions(
     ]
 
 
+def _apply_scoped_negation(
+    summary: str,
+    lexical: Sequence[_Fact],
+    rules: Mapping[str, object],
+    protected: Sequence[tuple[int, int]],
+) -> tuple[list[_Fact], tuple[tuple[int, int], ...]]:
+    cfg = rules.get("negation_matching", {})
+    expressions = sorted(
+        (
+            str(value)
+            for value in cfg.get("expressions", ())
+        ),
+        key=len,
+        reverse=True,
+    )
+    protected_words = tuple(str(value) for value in cfg.get("protected_words", ()))
+    end_tokens = tuple(str(value) for value in cfg.get("scope_end_tokens", ()))
+    max_action_gap = int(cfg.get("max_action_gap", 2))
+    max_object_gap = int(cfg.get("max_object_gap", 1))
+    single_char_modifiers = tuple(str(value) for value in cfg.get("single_char_modifiers", ()))
+
+    covered_ranges = list(protected)
+    for word in protected_words:
+        for start, end in _term_occurrences(summary, word):
+            covered_ranges.append((start, end))
+
+    anchors: list[tuple[int, int, str]] = []
+    for expr in expressions:
+        if not expr:
+            continue
+        for start, end in _term_occurrences(summary, expr):
+            if _overlaps(start, end, covered_ranges):
+                continue
+            covered_ranges.append((start, end))
+            anchors.append((start, end, expr))
+    anchors.sort(key=lambda anchor: (anchor[0], anchor[1]))
+
+    negated: set[_Fact] = set()
+    negation_facts: list[_Fact] = []
+    governed_ranges: list[tuple[int, int]] = []
+    for a_start, a_end, expr in anchors:
+        allowed_gaps = ("", *single_char_modifiers) if len(expr) == 1 else None
+        scope_end = len(summary)
+        for token in end_tokens:
+            pos = summary.find(token, a_end)
+            if pos != -1:
+                scope_end = min(scope_end, pos)
+        action_hits = sorted(
+            (
+                fact
+                for fact in lexical
+                if fact.slot in {"cash_action", "business_relation"}
+                and a_end <= fact.start < scope_end
+                and fact.start - a_end <= max_action_gap
+                and (allowed_gaps is None or summary[a_end : fact.start] in allowed_gaps)
+            ),
+            key=lambda fact: (fact.start, fact.slot != "cash_action", -len(fact.text)),
+        )
+        if action_hits:
+            target = action_hits[0]
+            later_actions = [
+                fact.start
+                for fact in lexical
+                if fact.slot == "cash_action" and fact.start >= target.end and fact.start < scope_end
+            ]
+            object_limit = min(later_actions) if later_actions else scope_end
+            objects = [
+                fact
+                for fact in lexical
+                if fact.slot in {"business_object", "refund"}
+                and a_end <= fact.start
+                and fact.end <= object_limit
+            ]
+            targets = [target, *objects]
+        else:
+            obj_hits = [
+                fact
+                for fact in lexical
+                if fact.slot == "business_object"
+                and a_end <= fact.start < scope_end
+                and fact.start - a_end <= max_object_gap
+                and fact.end <= scope_end
+                and (allowed_gaps is None or summary[a_end : fact.start] in allowed_gaps)
+            ]
+            if not obj_hits:
+                continue
+            first_start = min(fact.start for fact in obj_hits)
+            targets = [fact for fact in obj_hits if fact.start == first_start]
+        negated.update(targets)
+        negation_facts.append(
+            _Fact("negation", "negative", summary[a_start:a_end], a_start, a_end)
+        )
+        governed_ranges.append((a_start, scope_end))
+
+    transformed = [
+        _Fact(
+            f"{fact.slot}_negated" if fact in negated else fact.slot,
+            fact.value,
+            fact.text,
+            fact.start,
+            fact.end,
+            fact.source,
+        )
+        for fact in lexical
+    ]
+    return [*transformed, *negation_facts], tuple(governed_ranges)
+
+
 def _normalize_business_relations(
     summary: str,
     facts: Sequence[_Fact],
+    protected_ranges: Sequence[tuple[int, int]] = (),
 ) -> list[_Fact]:
     """先绑定复合名词和服务对象，避免孤立关键词越级形成候选。"""
     normalized = list(facts)
+    protected = tuple(protected_ranges) + tuple(
+        (fact.start, fact.end)
+        for fact in facts
+        if fact.slot == "counterparty_entity"
+    )
 
     wage_account_spans = tuple(
         match.span()
@@ -427,6 +552,7 @@ def _normalize_business_relations(
             r"(?:农民工?)?工资(?:专用)?(?:账户|专户)|工资保证金",
             summary,
         )
+        if not _overlaps(match.start(), match.end(), protected)
     )
     if wage_account_spans:
         normalized = [
@@ -447,11 +573,16 @@ def _normalize_business_relations(
         fact.slot == "counterparty_role" and fact.value == "employee"
         for fact in normalized
     )
-    advance_match = re.search(
-        r"(?:退回|归还|收回)[^，,。；;]{0,6}(借款|借支)|"
-        r"(借款|借支)[^，,。；;]{0,6}(?:退回|归还)",
-        summary,
-    )
+    advance_matches = [
+        match
+        for match in re.finditer(
+            r"(?:退回|归还|收回)[^，,。；;]{0,6}(借款|借支)|"
+            r"(借款|借支)[^，,。；;]{0,6}(?:退回|归还)",
+            summary,
+        )
+        if not _overlaps(match.start(), match.end(), protected)
+    ]
+    advance_match = advance_matches[0] if advance_matches else None
     if employee_role and advance_match is not None:
         normalized = [
             fact
@@ -474,7 +605,14 @@ def _normalize_business_relations(
         fact.slot == "business_object" and fact.value == "trade_goods"
         for fact in normalized
     )
-    asset_match = re.search(r"设备|固定资产|无形资产|生产线|在建工程|软件", summary)
+    asset_match = next(
+        (
+            match
+            for match in re.finditer(r"设备|固定资产|无形资产|生产线|在建工程|软件", summary)
+            if not _overlaps(match.start(), match.end(), protected)
+        ),
+        None,
+    )
     if trade_object and asset_match is not None:
         normalized.append(
             _Fact(
@@ -588,7 +726,8 @@ def _quality(
         return EvidenceQuality.INVALID
     if status == "needs_agent":
         return EvidenceQuality.INVALID
-    if {"conditional", "uncertainty", "negation"}.intersection(values) or len(candidates) > 1:
+    agent_negation = any(fact.slot == "negation" and fact.source == "agent" for fact in facts)
+    if {"conditional", "uncertainty"}.intersection(values) or agent_negation or len(candidates) > 1:
         return EvidenceQuality.WEAK
     if not candidates:
         return EvidenceQuality.WEAK
@@ -616,6 +755,82 @@ def _reason(status: str, candidates: Sequence[str], quality: EvidenceQuality) ->
     return f"摘要只形成部分业务语义，证据质量{quality.value}分"
 
 
+def _disabled_unexplained_spans(
+    summary: str,
+    facts: Sequence[_Fact],
+) -> tuple[SummarySpan, ...]:
+    covered = [False] * len(summary)
+    for fact in facts:
+        for index in range(fact.start, fact.end):
+            covered[index] = True
+    spans: list[SummarySpan] = []
+    for run in re.finditer(r"[\u4e00-\u9fff]+", summary):
+        start = run.start()
+        while start < run.end():
+            while start < run.end() and covered[start]:
+                start += 1
+            end = start
+            while end < run.end() and not covered[end]:
+                end += 1
+            if end > start:
+                spans.append(SummarySpan("unexplained", summary[start:end], start, end))
+            start = end
+    if not spans and summary.strip():
+        start = 0
+        while start < len(summary) and summary[start].isspace():
+            start += 1
+        end = len(summary)
+        while end > start and summary[end - 1].isspace():
+            end -= 1
+        if end > start:
+            spans.append(SummarySpan("unexplained", summary[start:end], start, end))
+    return tuple(spans)
+
+
+def _analyze_without_keyword_matching(
+    summary: str,
+    rules: Mapping[str, object],
+    agent_facts: Sequence[_Fact],
+) -> SummarySemanticResult:
+    noise = _noise_facts(summary, rules)
+    facts = [*noise, *agent_facts]
+    unexplained = () if agent_facts else _disabled_unexplained_spans(summary, facts)
+    unresolved = () if not summary.strip() else _unresolved_slots(facts, unexplained)
+    if unresolved and not agent_facts:
+        unresolved = tuple(
+            dict.fromkeys((*unresolved, *_allowed_values(rules).keys()))
+        )
+    meaningful = [
+        fact
+        for fact in facts
+        if fact.slot not in {"noise", "noise_date", "noise_amount", "noise_number", "counterparty_entity", "document_context"}
+    ]
+    if not summary.strip():
+        status = "invalid"
+    elif unresolved:
+        status = "needs_agent"
+    elif agent_facts and meaningful:
+        status = "agent_complete"
+    else:
+        status = "invalid"
+    candidates = _candidate_ids(facts, rules) if status == "agent_complete" else ()
+    quality = _quality(facts, candidates, status, rules)
+    spans = tuple(
+        fact.public()
+        for fact in sorted(facts, key=lambda fact: (fact.start, fact.end, fact.slot, fact.source))
+    )
+    return SummarySemanticResult(
+        summary,
+        status,
+        spans,
+        candidates,
+        quality,
+        _reason(status, candidates, quality),
+        unresolved if status == "needs_agent" else (),
+        unexplained if status == "needs_agent" else (),
+    )
+
+
 def _analyze(
     summary: str,
     rules: Mapping[str, object],
@@ -623,6 +838,8 @@ def _analyze(
 ) -> SummarySemanticResult:
     if not isinstance(summary, str):
         raise TypeError("摘要必须是字符串")
+    if not _keyword_matching_enabled(rules):
+        return _analyze_without_keyword_matching(summary, rules, agent_facts)
     noise = _noise_facts(summary, rules)
     entities = _entity_facts(summary, rules)
     protected = [(fact.start, fact.end) for fact in (*noise, *entities)]
@@ -636,13 +853,19 @@ def _analyze(
             and summary[max(0, fact.start - 1) : fact.start] == "招"
         )
     ]
+    lexical, governed_ranges = _apply_scoped_negation(
+        summary,
+        lexical,
+        rules,
+        tuple((fact.start, fact.end) for fact in entities),
+    )
     facts = _normalize_nested_actions(
         summary,
         (*noise, *entities, *lexical, *agent_facts),
         rules,
     )
     facts = _apply_action_conditioned_object_overrides(facts, rules)
-    facts = _normalize_business_relations(summary, facts)
+    facts = _normalize_business_relations(summary, facts, governed_ranges)
     unexplained = _unexplained_business_spans(summary, facts, rules)
     unresolved = _unresolved_slots(facts, unexplained)
     meaningful = [
@@ -680,9 +903,31 @@ def analyze_summary(summary: str, rules: Mapping[str, object]) -> SummarySemanti
     return _analyze(summary, rules)
 
 
-def build_summary_agent_task(result: SummarySemanticResult) -> dict[str, object] | None:
+_SUMMARY_ALLOWED_VALUES_CACHE: dict[str, set[str]] | None = None
+
+
+def _summary_enum_hint(
+    slots: Sequence[str], rules: Mapping[str, object] | None
+) -> str:
+    global _SUMMARY_ALLOWED_VALUES_CACHE
+    if rules is not None:
+        allowed = _allowed_values(rules)
+    else:
+        if _SUMMARY_ALLOWED_VALUES_CACHE is None:
+            loaded = load_summary_rules(Path(__file__).resolve().parents[2])
+            _SUMMARY_ALLOWED_VALUES_CACHE = _allowed_values(loaded)
+        allowed = _SUMMARY_ALLOWED_VALUES_CACHE
+    hint = {slot: sorted(allowed.get(slot, set())) for slot in slots}
+    return json.dumps(hint, ensure_ascii=False, sort_keys=True)
+
+
+def build_summary_agent_task(
+    result: SummarySemanticResult,
+    rules: Mapping[str, object] | None = None,
+) -> dict[str, object] | None:
     if result.status != "needs_agent":
         return None
+    enum_hint = _summary_enum_hint(result.unresolved_slots, rules)
     return {
         "task_id": "SUMMARY-" + hashlib.sha256(result.summary.encode("utf-8")).hexdigest()[:20],
         "summary": result.summary,
@@ -693,7 +938,27 @@ def build_summary_agent_task(result: SummarySemanticResult) -> dict[str, object]
         ],
         "allowed_slots": list(result.unresolved_slots),
         "allowed_outcomes": ["resolved", "source_insufficient"],
-        "instruction": "只返回未解释原文中的受控语义槽位、枚举值和半开区间；确实无法从原文解释时返回source_insufficient；不得判断项目、质量、分数或动作。",
+        "instruction": (
+            "只返回未解释原文中的受控语义槽位、枚举值和半开区间；确实无法从原文解释时返回source_insufficient；"
+            "不得判断项目、质量、分数或动作。当前未决槽位可用枚举值：" + enum_hint
+            + (
+                ""
+                if dictionary_matching_enabled()
+                else (
+                    "。受控枚举仅说明原文含义，原文未交代的事实不能补造："
+                    "否定项不作为肯定事实，整句纯否定只交否定标记negative；"
+                    "转折后或句中有实际事项时只交实际有效片段，不把否定标记套用在后一句。"
+                    "解释摘要时按整句分别提取收付方向、具体业务关系、对象、明确的对方身份和属性；"
+                    "明确的购建长期资产用business_relation=acquire和business_object=long_asset"
+                    "（或用long_asset_acquisition），purchase仅表示商品或劳务采购，用途不能替代已写明的费用对象；"
+                    "区分个税本身与服务对象，工资个税对象用employee_individual_tax"
+                    "（另有工资身份或税务服务属性时保留employee或employee_tax_service），"
+                    "股东个税对象用shareholder_individual_tax（属性可用shareholder_tax_service），"
+                    "另有身份信息就一并保留；仅知道是个税、对象不明时用staff_individual_tax，"
+                    "明确工资个税用employee_individual_tax或employee_tax_service，非员工不能当员工。"
+                )
+            )
+        ),
     }
 
 

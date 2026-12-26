@@ -1183,22 +1183,25 @@ def test_pledge_status_change_requires_period_specific_scope_cleanup() -> None:
     candidate = proposal.candidates[0]
 
     assert candidate.system_suggestion == "clarify_period_change"
-    with pytest.raises(ValueError, match="按期间"):
-        confirm_cash_scope(
-            proposal,
-            {
-                candidate.account_key: {
-                    "status": "include",
-                    "short_term": True,
-                    "high_liquidity": True,
-                    "known_cash_amount": True,
-                    "low_value_change_risk": True,
-                    "available_for_payment": True,
-                }
-            },
-        )
-    scope = confirm_cash_scope(proposal, {candidate.account_key: "exclude"})
-    assert candidate.account_key in scope.excluded_keys
+    # 摘要质押变动词不否决已确认include；定期存款纳入仍须现金等价物五项事实全部为True。
+    scope = confirm_cash_scope(
+        proposal,
+        {
+            candidate.account_key: {
+                "status": "include",
+                "short_term": True,
+                "high_liquidity": True,
+                "known_cash_amount": True,
+                "low_value_change_risk": True,
+                "available_for_payment": True,
+            }
+        },
+    )
+    assert candidate.account_key in scope.included_keys
+    with pytest.raises(ValueError, match="四项条件"):
+        confirm_cash_scope(proposal, {candidate.account_key: {"status": "include"}})
+    scope_excluded = confirm_cash_scope(proposal, {candidate.account_key: "exclude"})
+    assert candidate.account_key in scope_excluded.excluded_keys
 
 
 def test_unique_amount_selection_without_summary_is_not_marked_summary_dependent() -> None:

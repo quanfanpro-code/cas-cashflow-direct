@@ -105,7 +105,7 @@ def apply_documented_reversals(
         ):
             continue
         current = decision_by_id[reversal.component_id]
-        if current.excluded:
+        if current.excluded or current.account_contradictions:
             continue
         basis = (
             f"摘要明确引用{reference_date} {reference.group('word')}-{reference.group('number')}号凭证；"

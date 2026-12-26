@@ -80,18 +80,19 @@
       "债权投资",
       "理财"
     ],
-    "restricted_terms": [
+    "restricted_deposit_terms": [
       "受限",
       "冻结",
       "保证金",
       "质押",
       "监管"
     ],
-    "period_change_terms": [
-      "质押",
-      "解除质押",
-      "冻结",
-      "解除冻结"
+    "non_product_node_suffixes": [
+      "咨询费",
+      "手续费",
+      "服务费",
+      "培训费",
+      "业务费"
     ],
     "cash_equivalent_required_facts": [
       "short_term",
@@ -138,41 +139,14 @@
       "偿还",
       "分配股利"
     ],
-    "noncash_summary_terms": [
-      "计提"
-    ],
-    "principal_account_terms": [
-      "借款",
-      "债务"
-    ],
-    "interest_account_terms": [
-      "利息"
-    ],
     "single_cash_same_summary_exact_match": true,
     "relations": {
       "version": "2026-10-10-v1",
       "max_search_states": 4096,
       "max_relation_rows": 256,
-      "internal_transfer_summary_terms": [
-        "转款",
-        "转账",
-        "划转",
-        "转存",
-        "销户",
-        "提现"
-      ],
       "payroll_accounts": [
         "应付职工薪酬",
         "应付工资"
-      ],
-      "payroll_terms": [
-        "工资",
-        "奖金",
-        "年终奖",
-        "薪酬",
-        "社保",
-        "社会保险",
-        "公积金"
       ],
       "settlement_accounts": [
         "其他应收款",
@@ -181,12 +155,6 @@
         "应付票据",
         "应收利息",
         "应交税费"
-      ],
-      "accrual_terms": [
-        "计提",
-        "结转个人所得税",
-        "非现金调整",
-        "发票"
       ],
       "accrual_account_pairs": [
         [
@@ -224,19 +192,6 @@
           "应付账款",
           "原材料"
         ]
-      ],
-      "on_behalf_pattern": "代.{1,40}?付",
-      "deduction_object_pattern": "(?:代扣|扣)(?P<object>[\\u4e00-\\u9fff]{2,20}?)(?:员工|人员).*工资.*(?:代还|还款|借款)",
-      "principal_accounts": [
-        "借款",
-        "债务"
-      ],
-      "interest_accounts": [
-        "利息"
-      ],
-      "vat_accounts": [
-        "进项税",
-        "销项税"
       ]
     }
   },

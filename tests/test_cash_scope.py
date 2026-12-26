@@ -80,9 +80,18 @@ def test_deposit_basis_cannot_bypass_investment_or_restriction(name):
         confirm_cash_scope(proposal, {key: facts})
 
 
-def test_deposit_basis_does_not_bypass_period_pledge_change():
-    with pytest.raises(ValueError, match="按期间"):
-        confirm_cash_scope(_proposal(summary="解除质押"), {"1002": _deposit_facts()})
+def test_deposit_basis_period_summary_with_confirmed_facts_allows_include():
+    scope = confirm_cash_scope(_proposal(summary="解除质押"), {"1002": _deposit_facts()})
+    assert "1002" in scope.included_keys
+
+    incomplete = {**_deposit_facts(), "unrestricted": False}
+    with pytest.raises(ValueError):
+        confirm_cash_scope(_proposal(summary="解除质押"), {"1002": incomplete})
+    with pytest.raises(ValueError):
+        confirm_cash_scope(
+            _proposal(name="1002 银行存款_质押定期存款", summary="解除质押"),
+            {"1002": _deposit_facts()},
+        )
 
 
 def test_pipeline_retains_original_cash_confirmation_in_state_and_database(tmp_path):

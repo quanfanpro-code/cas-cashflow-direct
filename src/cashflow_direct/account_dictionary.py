@@ -35,6 +35,7 @@ class AccountSemanticEntry:
     inflow_candidate_item_ids: tuple[str, ...] = ()
     outflow_candidate_item_ids: tuple[str, ...] = ()
     quality_score: int = 0
+    contradictions: tuple[str, ...] = ()
 
     def item_for_cash_direction(self, cash_delta_cent: int) -> str:
         """同一路径允许按现金流入、流出分别指向项目。"""
@@ -72,6 +73,7 @@ class AccountPathSlot:
     allowed_relations: tuple[str, ...] = (
         "用途",
         "对象",
+        "核算对象",
         "资产属性",
         "费用性质",
         "非现金关系",
@@ -87,10 +89,27 @@ class AccountPathRelation:
 
 
 @dataclass(frozen=True, slots=True)
+class AccountPathContradiction:
+    rule_id: str
+    parent_level_index: int
+    child_level_index: int
+    parent_node_text: str
+    child_node_text: str
+    parent_concept: str
+    child_concept: str
+    description: str
+    explanation: str
+
+
+@dataclass(frozen=True, slots=True)
 class AccountSemanticRules:
     concepts: tuple[dict[str, object], ...]
     path_rules: tuple[dict[str, object], ...]
     inheritance_rules: tuple[dict[str, object], ...] = ()
+    keyword_matching: bool = True
+    negation_prefixes: tuple[str, ...] = ()
+    contradiction_rules: tuple[dict[str, object], ...] = ()
+    entity_concept: str = "counterparty_entity"
 
     @property
     def allowed_concepts(self) -> tuple[str, ...]:
@@ -111,6 +130,7 @@ class AccountPathSemanticResult:
     unresolved_slots: tuple[AccountPathSlot, ...]
     matched_rule_ids: tuple[str, ...] = ()
     relations: tuple[AccountPathRelation, ...] = ()
+    contradictions: tuple[AccountPathContradiction, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +200,10 @@ def _from_payload(payload: dict, default_layer: str) -> AccountSemanticEntry:
             str(value) for value in payload.get("outflow_candidate_item_ids", ())
         ),
         quality_score=int(payload.get("quality_score", 0) or 0),
+        contradictions=tuple(
+            str(value.get("explanation", "") if isinstance(value, dict) else value)
+            for value in payload.get("contradictions", ())
+        ),
     )
 
 
@@ -189,6 +213,15 @@ def load_account_semantic_rules(root: Path) -> AccountSemanticRules:
         tuple(dict(item) for item in payload.get("concepts", ())),
         tuple(dict(item) for item in payload.get("path_rules", ())),
         tuple(dict(item) for item in payload.get("inheritance_rules", ())),
+        keyword_matching=True,
+        negation_prefixes=tuple(
+            str(value)
+            for value in payload.get("negation_matching", {}).get("prefixes", ())
+        ),
+        contradiction_rules=tuple(
+            dict(item) for item in payload.get("path_contradiction_rules", ())
+        ),
+        entity_concept=str(payload.get("entity_concept", "counterparty_entity")),
     )
 
 
@@ -203,10 +236,55 @@ def merge_dictionaries(common: AccountDictionary, custom: AccountDictionary) -> 
     )
 
 
+def _normalize_match_text(text: str) -> str:
+    return text.replace(" ", "").replace("-", "").replace("－", "")
+
+
+def _term_hit_spans(
+    node_text: str,
+    term: str,
+    negation_prefixes: tuple[str, ...] = (),
+    exclude_terms: tuple[str, ...] = (),
+) -> tuple[tuple[int, int], ...]:
+    normalized = _normalize_match_text(node_text)
+    needle = _normalize_match_text(term)
+    if not needle:
+        return ()
+    excludes: list[tuple[int, int]] = []
+    for phrase in exclude_terms:
+        excluded = _normalize_match_text(phrase)
+        pos = normalized.find(excluded) if excluded else -1
+        while pos >= 0:
+            excludes.append((pos, pos + len(excluded)))
+            pos = normalized.find(excluded, pos + 1)
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while True:
+        index = normalized.find(needle, start)
+        if index < 0:
+            break
+        end = index + len(needle)
+        prefix = normalized[max(0, index - 3) : index]
+        negated = any(prefix.endswith(p) for p in negation_prefixes if p)
+        excluded = any(a < end and index < b for a, b in excludes)
+        if not negated and not excluded:
+            spans.append((index, end))
+        start = index + 1
+    return tuple(spans)
+
+
+def _concept_term_hits(
+    node_text: str,
+    term: str,
+    negation_prefixes: tuple[str, ...] = (),
+    exclude_terms: tuple[str, ...] = (),
+) -> bool:
+    return bool(_term_hit_spans(node_text, term, negation_prefixes, exclude_terms))
+
+
 def _concept_matches(node_text: str, term: str) -> bool:
-    normalized = node_text.replace(" ", "").replace("-", "").replace("－", "")
-    needle = term.replace(" ", "").replace("-", "").replace("－", "")
-    return bool(needle and needle in normalized)
+    needle = _normalize_match_text(term)
+    return bool(needle and needle in _normalize_match_text(node_text))
 
 
 def _node_concepts(
@@ -216,23 +294,33 @@ def _node_concepts(
 ) -> tuple[AccountNodeConcept, ...]:
     found: list[AccountNodeConcept] = []
     seen: set[tuple[int, str]] = set()
-    for level_index, node_text in enumerate(levels):
-        for definition in rules.concepts:
-            concept = str(definition["concept"])
-            terms = tuple(str(value) for value in definition.get("terms", ()))
-            hits = [term for term in terms if _concept_matches(node_text, term)]
-            if hits and (level_index, concept) not in seen:
-                source_text = max(hits, key=len)
-                found.append(
-                    AccountNodeConcept(
-                        level_index,
-                        node_text,
-                        concept,
-                        source_text,
-                        str(definition.get("role", "direct")),
-                    )
+    if rules.keyword_matching:
+        for level_index, node_text in enumerate(levels):
+            for definition in rules.concepts:
+                concept = str(definition["concept"])
+                terms = tuple(str(value) for value in definition.get("terms", ()))
+                exclude_terms = tuple(
+                    str(value) for value in definition.get("exclude_terms", ())
                 )
-                seen.add((level_index, concept))
+                hits = [
+                    term
+                    for term in terms
+                    if _concept_term_hits(
+                        node_text, term, rules.negation_prefixes, exclude_terms
+                    )
+                ]
+                if hits and (level_index, concept) not in seen:
+                    source_text = max(hits, key=len)
+                    found.append(
+                        AccountNodeConcept(
+                            level_index,
+                            node_text,
+                            concept,
+                            source_text,
+                            str(definition.get("role", "direct")),
+                        )
+                    )
+                    seen.add((level_index, concept))
     for item in agent_concepts:
         if item.level_index < 0 or item.level_index >= len(levels):
             continue
@@ -242,7 +330,7 @@ def _node_concepts(
             found.append(item)
             seen.add((item.level_index, item.concept))
     for level_index, node_text in enumerate(levels):
-        if any(item.level_index == level_index for item in found):
+        if not rules.keyword_matching or any(item.level_index == level_index for item in found):
             continue
         parent_concepts = {
             item.concept for item in found if item.level_index < level_index
@@ -250,7 +338,16 @@ def _node_concepts(
         for rule in rules.inheritance_rules:
             parent_concept = str(rule.get("parent_concept", ""))
             terms = tuple(str(value) for value in rule.get("terms", ()))
-            hits = [term for term in terms if _concept_matches(node_text, term)]
+            exclude_terms = tuple(str(value) for value in rule.get("exclude_terms", ()))
+            hits = []
+            for term in terms:
+                needle = _normalize_match_text(term)
+                if len(needle) == 1 and _normalize_match_text(node_text) == needle:
+                    hits.append(term)
+                elif len(needle) > 1 and _concept_term_hits(
+                    node_text, term, rules.negation_prefixes, exclude_terms
+                ):
+                    hits.append(term)
             if parent_concept not in parent_concepts or not hits:
                 continue
             concept = str(rule["concept"])
@@ -268,6 +365,48 @@ def _node_concepts(
     return tuple(found)
 
 
+def _concept_spans(item: AccountNodeConcept) -> tuple[int, int] | None:
+    node = _normalize_match_text(item.node_text)
+    needle = _normalize_match_text(item.source_text)
+    start = node.find(needle) if needle else -1
+    return (start, start + len(needle)) if start >= 0 else None
+
+
+def _items_independent(
+    first: AccountNodeConcept, second: AccountNodeConcept
+) -> bool:
+    if first.level_index != second.level_index:
+        return True
+    a = _concept_spans(first)
+    b = _concept_spans(second)
+    if a is None or b is None:
+        return False
+    return a[1] <= b[0] or b[1] <= a[0]
+
+
+def _distinct_evidence_satisfied(
+    groups: tuple[tuple[str, ...], ...],
+    concepts: tuple[AccountNodeConcept, ...],
+) -> bool:
+    options = [
+        [item for item in concepts if item.concept in group]
+        for group in groups
+    ]
+    if not options or any(not group_options for group_options in options):
+        return False
+
+    def backtrack(index: int, chosen: tuple[AccountNodeConcept, ...]) -> bool:
+        if index == len(options):
+            return True
+        return any(
+            all(_items_independent(candidate, other) for other in chosen)
+            and backtrack(index + 1, (*chosen, candidate))
+            for candidate in options[index]
+        )
+
+    return backtrack(0, ())
+
+
 def _rule_matches(
     rule: dict[str, object],
     concepts: tuple[AccountNodeConcept, ...],
@@ -275,19 +414,128 @@ def _rule_matches(
 ) -> bool:
     names = {item.concept for item in concepts}
     level1 = {item.concept for item in concepts if item.level_index == 0}
+    detail = {item.concept for item in concepts if item.level_index > 0}
+    leaf_index = level_count - 1
+    leaf = {item.concept for item in concepts if item.level_index == leaf_index}
     required = {str(value) for value in rule.get("require_all", ())}
     any_of = {str(value) for value in rule.get("require_any", ())}
     forbidden = {str(value) for value in rule.get("forbid", ())}
     level1_required = {str(value) for value in rule.get("level1_all", ())}
     level1_any = {str(value) for value in rule.get("level1_any", ())}
+    level1_forbidden = {str(value) for value in rule.get("level1_forbid", ())}
+    detail_required = {str(value) for value in rule.get("detail_all", ())}
+    detail_any = {str(value) for value in rule.get("detail_any", ())}
+    detail_forbidden = {str(value) for value in rule.get("detail_forbid", ())}
+    leaf_any = {str(value) for value in rule.get("leaf_any", ())}
+    leaf_forbidden = {str(value) for value in rule.get("leaf_forbid", ())}
+    distinct_groups = tuple(
+        tuple(str(value) for value in group)
+        for group in rule.get("distinct_evidence", ())
+    )
     return bool(
         level_count >= int(rule.get("min_levels", 1))
+        and level_count <= int(rule.get("max_levels", level_count))
         and required.issubset(names)
         and (not any_of or names.intersection(any_of))
         and not names.intersection(forbidden)
         and level1_required.issubset(level1)
         and (not level1_any or level1.intersection(level1_any))
+        and not level1.intersection(level1_forbidden)
+        and detail_required.issubset(detail)
+        and (not detail_any or detail.intersection(detail_any))
+        and not detail.intersection(detail_forbidden)
+        and (not leaf_any or leaf.intersection(leaf_any))
+        and not leaf.intersection(leaf_forbidden)
+        and (not distinct_groups or _distinct_evidence_satisfied(distinct_groups, concepts))
     )
+
+
+def _rule_concepts(
+    concepts: tuple[AccountNodeConcept, ...],
+    rules: AccountSemanticRules,
+    relations: tuple[AccountPathRelation, ...] = (),
+) -> tuple[AccountNodeConcept, ...]:
+    entity_levels = {
+        item.level_index for item in concepts if item.concept == rules.entity_concept
+    }
+    object_levels = {
+        item.child_level_index
+        for item in relations
+        if item.relation in {"对象", "核算对象"}
+    } - entity_levels
+    roles = {
+        str(definition["concept"]): str(definition.get("role", "direct"))
+        for definition in rules.concepts
+    }
+    return tuple(
+        item
+        for item in concepts
+        if (
+            item.level_index not in entity_levels
+            or item.concept == rules.entity_concept
+            or roles.get(item.concept) == "neutral"
+        )
+        and not (
+            item.level_index in object_levels
+            and item.concept == "long_asset_detail"
+        )
+    )
+
+
+def _find_contradictions(
+    account_path: str,
+    concepts: tuple[AccountNodeConcept, ...],
+    rules: AccountSemanticRules,
+) -> tuple[AccountPathContradiction, ...]:
+    found: list[AccountPathContradiction] = []
+    for rule in rules.contradiction_rules:
+        parent_name = str(rule.get("parent_concept", ""))
+        child_name = str(rule.get("child_concept", ""))
+        min_child_level = int(rule.get("min_child_level", 1))
+        child_also = {str(value) for value in rule.get("child_also", ())}
+        description = str(rule.get("description", ""))
+        pair = next(
+            (
+                (parent, child)
+                for parent in concepts
+                if parent.concept == parent_name
+                for child in concepts
+                if child.concept == child_name
+                and parent.level_index < child.level_index
+                and child.level_index >= min_child_level
+                and (
+                    not child_also
+                    or any(
+                        other.level_index == child.level_index
+                        and other.concept in child_also
+                        for other in concepts
+                    )
+                )
+            ),
+            None,
+        )
+        if pair is None:
+            continue
+        parent, child = pair
+        explanation = (
+            f"完整路径“{account_path}”第{parent.level_index + 1}层“{parent.node_text}”"
+            f"（命中“{parent.source_text}”）与第{child.level_index + 1}层“{child.node_text}”"
+            f"（命中“{child.source_text}”）业务性质矛盾：{description}"
+        )
+        found.append(
+            AccountPathContradiction(
+                rule_id=str(rule.get("rule_id", "")),
+                parent_level_index=parent.level_index,
+                child_level_index=child.level_index,
+                parent_node_text=parent.node_text,
+                child_node_text=child.node_text,
+                parent_concept=parent_name,
+                child_concept=child_name,
+                description=description,
+                explanation=explanation,
+            )
+        )
+    return tuple(found)
 
 
 def _fixed_account_quality(
@@ -351,6 +599,8 @@ def analyze_account_path(
     """按完整父子路径形成候选；任何单段概念都不能直接返回项目。"""
     levels = split_account_levels(account_path)
     concepts = _node_concepts(levels, rules, agent_concepts)
+    rule_concepts = _rule_concepts(concepts, rules, agent_relations)
+    contradictions = _find_contradictions(account_path, rule_concepts, rules)
     recognized_levels = {item.level_index for item in concepts}
     unresolved_slots = tuple(
         AccountPathSlot(index, node, rules.allowed_concepts)
@@ -360,7 +610,7 @@ def analyze_account_path(
     matches = tuple(
         rule
         for rule in rules.path_rules
-        if _rule_matches(rule, concepts, len(levels))
+        if _rule_matches(rule, rule_concepts, len(levels))
     )
     if any(bool(rule.get("stop")) for rule in matches):
         matches = tuple(rule for rule in matches if bool(rule.get("stop")))
@@ -387,7 +637,7 @@ def analyze_account_path(
     )
     matched_rule_ids = tuple(str(rule["rule_id"]) for rule in matches)
     quality = _fixed_account_quality(
-        concepts,
+        rule_concepts,
         candidates,
         inflow,
         outflow,
@@ -428,9 +678,11 @@ def analyze_account_path(
         f"第{item.parent_level_index + 1}层→第{item.child_level_index + 1}层={item.relation}"
         for item in agent_relations
     )
+    contradiction_basis = "；".join(item.explanation for item in contradictions)
     basis = (
         f"完整路径“{account_path}”；节点概念：{concept_basis or '无'}；"
         f"父子关系：{relation_basis or '按路径层级'}；路径规则：{rule_basis}"
+        + (f"；上下级业务性质矛盾：{contradiction_basis}" if contradiction_basis else "")
     )
     return AccountPathSemanticResult(
         account_path,
@@ -445,6 +697,7 @@ def analyze_account_path(
         unresolved_slots,
         matched_rule_ids,
         agent_relations,
+        contradictions,
     )
 
 
@@ -484,6 +737,8 @@ def merge_account_agent_concepts(
     rules: AccountSemanticRules,
 ) -> AccountPathSemanticResult:
     """校验受限 Agent 答案，再由固定程序重算候选和质量。"""
+    if {"contradictions", "account_contradictions"}.intersection(payload):
+        raise ValueError("科目路径Agent不得自行认定或排除上下级科目业务性质矛盾")
     forbidden = {
         "item_id",
         "candidate_item_ids",
@@ -531,7 +786,7 @@ def merge_account_agent_concepts(
                 "agent",
             )
         )
-    allowed_relations = {"用途", "对象", "资产属性", "费用性质", "非现金关系"}
+    allowed_relations = {"用途", "对象", "核算对象", "资产属性", "费用性质", "非现金关系"}
     relations: list[AccountPathRelation] = []
     for raw in payload.get("relations", ()):
         relation = dict(raw)
@@ -575,7 +830,38 @@ def _entry_from_path_result(result: AccountPathSemanticResult) -> AccountSemanti
         inflow_candidate_item_ids=result.inflow_candidate_item_ids,
         outflow_candidate_item_ids=result.outflow_candidate_item_ids,
         quality_score=result.quality.value,
+        contradictions=tuple(item.explanation for item in result.contradictions),
     )
+
+
+_CONTRADICTION_LOOKUP_CACHE: dict[
+    tuple[int, str], tuple[AccountDictionary, tuple[str, ...]]
+] = {}
+
+
+def contradictions_for_account(
+    dictionary: AccountDictionary, account_path: str
+) -> tuple[str, ...]:
+    """汇总固定路径规则与已保存运行结果中的上下级实质矛盾说明。"""
+    key = (id(dictionary), account_path)
+    cached = _CONTRADICTION_LOOKUP_CACHE.get(key)
+    if cached is not None and cached[0] is dictionary:
+        return cached[1]
+    texts: list[str] = []
+    if dictionary.rules is not None and dictionary.rules.contradiction_rules:
+        for item in analyze_account_path(account_path, dictionary.rules).contradictions:
+            if item.explanation not in texts:
+                texts.append(item.explanation)
+    entry = dictionary.lookup_path(account_path)
+    if entry is not None:
+        for text in entry.contradictions:
+            if text and text not in texts:
+                texts.append(text)
+    result = tuple(texts)
+    if len(_CONTRADICTION_LOOKUP_CACHE) > 10000:
+        _CONTRADICTION_LOOKUP_CACHE.clear()
+    _CONTRADICTION_LOOKUP_CACHE[key] = (dictionary, result)
+    return result
 
 
 def collect_detail_segments(account_names) -> tuple[str, ...]:

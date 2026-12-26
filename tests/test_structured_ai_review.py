@@ -348,24 +348,44 @@ def test_invented_or_inapplicable_note_is_rejected() -> None:
     assert validation.invalid_ids == ("AI-1",)
 
 
-def test_ai_cannot_introduce_a_new_candidate_even_if_it_is_a_valid_statement_item() -> None:
+def test_ai_suggestions_allow_supported_outside_items_but_reject_illegal_or_wrong_direction() -> None:
     review = _review()
+    task = replace(_task(), summary_candidate_item_ids=("CFO-01",))
     payload = _payload()
     payload["summary"] = {
         **payload["summary"],
-        "candidate_item_id": "CFI-05",
+        "candidate_item_id": "CFO-03",
     }
     payload["account_path"] = {
         **payload["account_path"],
-        "candidate_item_id": "CFI-05",
+        "candidate_item_id": "CFO-03",
     }
 
-    validation = review.validate_structured_ai_results(
-        (_task(),), (payload,), {"CFO-01", "CFO-03", "CFI-05"}
+    allowed = review.validate_structured_ai_results(
+        (task,), (payload,), {"CFO-01", "CFO-03", "CFO-04"}
     )
+    assert allowed.valid_results, allowed.invalid_ids
 
-    assert validation.valid_results == ()
-    assert validation.invalid_ids == ("AI-1",)
+    out_of_leaf_set = review.validate_structured_ai_results(
+        (task,), (payload,), {"CFO-01", "CFI-05"}
+    )
+    assert out_of_leaf_set.valid_results == ()
+    assert out_of_leaf_set.invalid_ids == ("AI-1",)
+
+    wrong_direction_payload = _payload()
+    wrong_direction_payload["summary"] = {
+        **wrong_direction_payload["summary"],
+        "candidate_item_id": "CFO-04",
+    }
+    wrong_direction_payload["account_path"] = {
+        **wrong_direction_payload["account_path"],
+        "candidate_item_id": "CFO-04",
+    }
+    wrong_direction = review.validate_structured_ai_results(
+        (task,), (wrong_direction_payload,), {"CFO-01", "CFO-03", "CFO-04"}
+    )
+    assert wrong_direction.valid_results == ()
+    assert wrong_direction.invalid_ids == ("AI-1",)
 
 
 def test_invalid_source_cannot_carry_candidate_or_facts() -> None:
@@ -387,7 +407,7 @@ def test_invalid_source_cannot_carry_candidate_or_facts() -> None:
     assert validation.invalid_ids == ("AI-1",)
 
 
-def test_each_ai_source_is_limited_to_its_own_candidate_set() -> None:
+def test_each_ai_source_suggestions_are_not_hard_limits() -> None:
     review = _review()
     task = replace(
         _task(),
@@ -401,28 +421,59 @@ def test_each_ai_source_is_limited_to_its_own_candidate_set() -> None:
         "candidate_item_id": "CFO-03",
     }
 
-    validation = review.validate_structured_ai_results(
+    allowed = review.validate_structured_ai_results(
         (task,), (payload,), {"CFO-01", "CFO-03"}
     )
+    assert allowed.valid_results
+    assert allowed.valid_results[0].summary.candidate_item_id == "CFO-03"
 
-    assert validation.valid_results == ()
-    assert validation.invalid_ids == ("AI-1",)
+    out_of_scope_direction = _payload()
+    out_of_scope_direction["summary"] = {
+        **out_of_scope_direction["summary"],
+        "candidate_item_id": "CFO-05",
+    }
+    rejected = review.validate_structured_ai_results(
+        (task,), (out_of_scope_direction,), {"CFO-01", "CFO-03", "CFO-05"}
+    )
+    assert rejected.valid_results == ()
+    assert rejected.invalid_ids == ("AI-1",)
 
 
-def test_ai_source_with_no_candidate_cannot_borrow_the_other_source_candidate() -> None:
+def test_ai_source_with_no_candidate_uses_own_text_and_still_cannot_borrow_text() -> None:
     review = _review()
     task = replace(
         _task(),
         summary_candidate_item_ids=(),
         account_path_candidate_item_ids=("CFO-01",),
+        open_candidate_sources=("summary",),
     )
 
-    validation = review.validate_structured_ai_results(
+    own_text = review.validate_structured_ai_results(
         (task,), (_payload(),), {"CFO-01", "CFO-03"}
     )
+    assert own_text.valid_results, own_text.invalid_ids
+    result = own_text.valid_results[0]
+    assert result.summary.quality.value == 45
+    from cashflow_direct.ai_review import AISourceReview
+    from cashflow_direct.decision_policy import EvidenceQuality
 
-    assert validation.valid_results == ()
-    assert validation.invalid_ids == ("AI-1",)
+    summary_only = replace(
+        result,
+        account_path=AISourceReview("", EvidenceQuality.INVALID, "", (), False, ()),
+        sources_independent=False,
+    )
+    assert review.recalculate_ai_evidence(summary_only).score == 45
+
+    borrowed = _payload()
+    borrowed["summary"] = {
+        **borrowed["summary"],
+        "basis_text": "合同负债_销售",
+    }
+    rejected = review.validate_structured_ai_results(
+        (task,), (borrowed,), {"CFO-01", "CFO-03"}
+    )
+    assert rejected.valid_results == ()
+    assert rejected.invalid_ids == ("AI-1",)
 
 
 def test_legacy_serial_second_round_is_not_accepted_as_classification_ai() -> None:

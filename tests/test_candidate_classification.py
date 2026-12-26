@@ -650,11 +650,12 @@ def test_summary_and_path_conflict_have_no_usable_score() -> None:
 
     decision = classify_component(component, load_rule_pack(ROOT))
 
-    assert decision.source_conflict is False
-    assert decision.business_conflict is True
-    assert decision.system_item_id == "CFO-05"
-    assert decision.evidence_score == 35
-    assert decision.account_path_candidate_item_ids == ("CFO-05", "CFI-06")
+    assert decision.source_conflict is True
+    assert decision.business_conflict is False
+    assert decision.account_path_candidate_item_ids == ("CFI-06",)
+    assert decision.summary_candidate_item_ids == ("CFO-05",)
+    assert decision.evidence_score is None
+    assert decision.account_contradictions == ()
     assert decision.resolved is False
 
 

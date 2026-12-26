@@ -214,5 +214,118 @@
       "purpose": ["capital_use", "operating_use", "production_use", "administrative_use", "customer_project_use", "own_asset_use"],
       "attribute": ["principal", "interest", "net_amount", "decisive_object", "employee_tax_service", "shareholder_tax_service"]
     }
+  },
+  "negation_matching": {
+    "expressions": [
+      "未曾",
+      "未被",
+      "没有",
+      "尚未",
+      "并非",
+      "不是",
+      "不含",
+      "不再",
+      "不予",
+      "未",
+      "非",
+      "无",
+      "不"
+    ],
+    "protected_words": [
+      "未分配",
+      "非标",
+      "非流动",
+      "非银行",
+      "未必",
+      "无形"
+    ],
+    "scope_end_tokens": [
+      "，",
+      ",",
+      "。",
+      "；",
+      ";",
+      "但"
+    ],
+    "max_action_gap": 2,
+    "max_object_gap": 1,
+    "single_char_modifiers": [
+      "实际"
+    ]
+  },
+  "summary_structure_terms": {
+    "internal_transfer_summary_terms": [
+      "转款",
+      "转账",
+      "划转",
+      "转存",
+      "销户",
+      "提现"
+    ],
+    "noncash_summary_terms": [
+      "计提"
+    ],
+    "accrual_terms": [
+      "计提",
+      "结转个人所得税",
+      "非现金调整",
+      "发票"
+    ],
+    "payroll_terms": [
+      "工资",
+      "奖金",
+      "年终奖",
+      "薪酬",
+      "社保",
+      "社会保险",
+      "公积金"
+    ],
+    "period_change_terms": [
+      "质押",
+      "解除质押",
+      "冻结",
+      "解除冻结"
+    ],
+    "individual_tax_terms": [
+      "个人所得税",
+      "个税"
+    ],
+    "individual_tax_object_terms": [
+      "工资",
+      "薪酬",
+      "职工",
+      "员工",
+      "奖金",
+      "分红",
+      "股利",
+      "劳务报酬"
+    ],
+    "on_behalf_pattern": "代.{1,40}?付",
+    "deduction_object_pattern": "(?:代扣|扣)(?P<object>[\\u4e00-\\u9fff]{2,20}?)(?:员工|人员).*工资.*(?:代还|还款|借款)"
+  },
+  "keyword_matching": {
+    "environment_variable": "CAS_CASHFLOW_DICTIONARY_MATCHING",
+    "default_enabled": true,
+    "matching_fields": [
+      "lexicons.terms",
+      "anchored_cash_actions.pattern",
+      "action_conditioned_object_overrides.terms",
+      "organization_suffix_pattern",
+      "non_entity_organization_terms",
+      "organization_suffix_non_entity_follow",
+      "agent_trigger_patterns",
+      "unexplained_business_patterns",
+      "program_keyword_normalization"
+    ],
+    "business_concept_fields": [
+      "lexicons.slot",
+      "lexicons.value"
+    ],
+    "combination_rule_fields": [
+      "candidate_rules",
+      "quality_rules",
+      "frames"
+    ],
+    "note": "matching_fields 为可整体停用的推断性关键词/表达式匹配层；停用后词条原样保留但不参与匹配，业务枚举、组合规则与质量规则照常执行。noise_patterns 为非业务噪声遮蔽，不产生业务候选。"
   }
 }

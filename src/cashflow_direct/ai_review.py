@@ -246,6 +246,43 @@ def _leaf_item_names() -> dict[str, str]:
     return _LEAF_ITEM_NAMES_CACHE
 
 
+_LEAF_ITEM_DIRECTIONS_CACHE: dict[str, str] | None = None
+
+
+def _leaf_item_directions() -> dict[str, str]:
+    global _LEAF_ITEM_DIRECTIONS_CACHE
+    if _LEAF_ITEM_DIRECTIONS_CACHE is None:
+        from cashflow_direct.classification import load_rule_pack
+
+        pack = load_rule_pack(Path(__file__).resolve().parents[2])
+        _LEAF_ITEM_DIRECTIONS_CACHE = {
+            item.item_id: item.normal_direction
+            for item in pack.statement_items
+            if item.is_leaf
+        }
+    return _LEAF_ITEM_DIRECTIONS_CACHE
+
+
+def _task_cash_direction(task: AITask) -> str:
+    if task.cash_direction in {"inflow", "outflow"}:
+        return task.cash_direction
+    if "现金方向：inflow" in task.context:
+        return "inflow"
+    if "现金方向：outflow" in task.context:
+        return "outflow"
+    return ""
+
+
+def _candidates_match_direction(
+    candidates: Sequence[str],
+    task_direction: str,
+    item_directions: Mapping[str, str],
+) -> bool:
+    if task_direction not in {"inflow", "outflow"}:
+        return True
+    return all(item_directions.get(value) == task_direction for value in candidates)
+
+
 def build_ai_review_instructions(task: AITask) -> dict[str, object]:
     """任务 JSONL 的独立填写说明：只给来源可用范围、收支事实与填法，不进 context。"""
     names = _leaf_item_names()
@@ -265,14 +302,18 @@ def build_ai_review_instructions(task: AITask) -> dict[str, object]:
     constraints = [
         "context 只含摘要原文与完整对方科目路径两个来源，basis_text 必须逐字摘自本来源原文，不得照抄字段标签或另一来源文字。",
         "quality 可填 strong、medium、weak、invalid（或对应质量值 45、25、10、0），程序按原文与事实限分并复算总分；不得自报分数、金额或后续动作。",
-        "classification_facts 写本来源原文支持的具体业务事实（用 维度:具体业务内容 的结构化短语，或与本来源原文有实质重合的业务片段），不能只写项目编号、分数、现金方向、照抄basis_text或无关句子；同一来源只支持多个候选时 quality 只能填 weak，且 candidate_item_ids 列出全部候选。",
+        "classification_facts 优先用受控标签填写本来源原文支持的具体事实：摘要来源用 summary:原文支持的具体摘要事实，科目路径来源用 account:原文支持的具体科目事实，或用已支持的其他标签（受控标签如 action、business、object、purpose 等）及与本来源原文有实质重合的业务片段；标签仅限受控标签，禁止自造标签。不能只写项目编号、分数、现金方向、照抄basis_text或无关句子；同一来源只支持多个候选时 quality 只能填 weak，且 candidate_item_ids 列出全部候选。",
         "两个来源都有效且事实不同才可将 sources_independent 填 true；只有一方有效或双方缺证时填 false。",
         "除 context、task_id、component_id 外，结果还须带 business_conflict、direction_status（compatible 或 incompatible）、reason、alternative_item_ids、note_ids、review_round、reviewer_id、model_id、带时区 ISO 格式的 reviewed_at、prior_result_difference；摘要与路径字段用 quality/basis_text/classification_facts/conflict 并含 candidate_item_id 或 candidate_item_ids。",
     ]
+    constraints.append(
+        "摘要可用项目范围与科目路径可用项目范围均为词典建议而非硬性限制；"
+        "有本来源原文依据且与原始现金方向一致的合法末级项目也可提出，质量由程序按真实依据复算。"
+    )
     if open_labels:
         constraints.append(
-            f"{'、'.join(open_labels)}的可用项目范围属于开放调查范围，仅供核实与提出线索，其 quality 由程序限为 weak；"
-            "没有真实原文依据时按缺证填 invalid，不得把开放范围当成既有证据来取得双强分数。"
+            f"{'、'.join(open_labels)}当前没有词典建议候选，仅供核实与提出线索，不因此压低原有证据质量；"
+            "没有真实原文依据时按缺证填 invalid，不得凭空取得分数。"
         )
     return {
         "原始收付方向": {
@@ -541,8 +582,9 @@ def _substantive_facts(
     open_source: bool = False,
     strict_open: bool = False,
 ) -> tuple[str, ...]:
-    """实质事实内容：非开放来源只认可受控标签下的已知业务代码或与本侧依据重合的事实，开放来源保留弱限分复核。"""
+    """实质事实内容：非开放来源沿用原受控标签与重合要求；开放来源认可已知业务码、原文重合或至少两处不同双字重合，strict_open 去照抄保障保持不变。"""
     basis_norm = _normalized_basis_text(basis_text).lower()
+    basis_bigrams = {basis_norm[i : i + 2] for i in range(len(basis_norm) - 1)}
     check_open_copy = open_source and strict_open
     basis_stripped = _strip_direction_prefix(basis_norm) if check_open_copy else ""
     segments = (
@@ -578,8 +620,24 @@ def _substantive_facts(
             or (len(norm) >= 2 and norm in basis_norm)
             or (not open_source and any(norm[i : i + 2] in basis_norm for i in range(len(norm) - 1)))
         )
+        code_supported = _is_known_business_code(content)
         if open_source:
-            if not sep and (norm == basis_norm or not overlaps_basis):
+            if sep and tag_key not in _CONTROLLED_FACT_TAGS:
+                continue
+            local_overlap = bool(basis_norm) and (
+                norm in basis_norm
+                or any(norm[i : i + 2] in basis_norm for i in range(max(0, len(norm) - 1)))
+            )
+            if check_open_copy:
+                overlap_for_open = local_overlap
+            else:
+                shared_bigrams = {
+                    norm[i : i + 2] for i in range(len(norm) - 1)
+                } & basis_bigrams
+                overlap_for_open = overlaps_basis or len(shared_bigrams) >= 2
+            if not code_supported and not overlap_for_open:
+                continue
+            if not sep and (norm == basis_norm or not overlap_for_open):
                 continue
             # 调查范围里的照抄原文、去收付前缀照抄、原文开头截短照抄或路径末级照抄不算实质事实。
             if check_open_copy and (
@@ -594,7 +652,7 @@ def _substantive_facts(
         else:
             if sep and tag_key not in _CONTROLLED_FACT_TAGS:
                 continue
-            if not _is_known_business_code(content):
+            if not code_supported:
                 if tag_key in _SOURCE_FACT_TAGS:
                     if not overlaps_basis:
                         continue
@@ -655,18 +713,25 @@ def _parse_source_review(
         if source is EvidenceSource.SUMMARY
         else task.account_path_candidate_item_ids
     )
-    allowed_candidates = set(
+    original_allowed = set(
         (task.candidate_item_ids or (task.system_item_id,))
         if source_candidates is None
         else source_candidates
     )
+    item_directions = _leaf_item_directions()
+    outside_original = not set(candidates).issubset(original_allowed)
     if quality is EvidenceQuality.INVALID:
         if candidates or basis or facts:
             return None
     elif (
         not candidates
         or any(value not in valid_item_ids for value in candidates)
-        or not set(candidates).issubset(allowed_candidates)
+        or (
+            outside_original
+            and not _candidates_match_direction(
+                candidates, _task_cash_direction(task), item_directions
+            )
+        )
         or (len(candidates) > 1 and quality is not EvidenceQuality.WEAK)
         or not basis.strip()
         or basis.strip() not in task.context
@@ -786,7 +851,12 @@ def validate_structured_ai_results(
             and isinstance(alternatives, list)
             and all(
                 item in valid_item_ids
-                and item in set(task.candidate_item_ids or (task.system_item_id,))
+                and (
+                    item in set(task.candidate_item_ids or (task.system_item_id,))
+                    or _candidates_match_direction(
+                        (item,), _task_cash_direction(task), _leaf_item_directions()
+                    )
+                )
                 for item in alternatives
             )
             and isinstance(note_ids, list)
@@ -1033,10 +1103,20 @@ def explain_structured_ai_failure(
         elif basis.strip() and not _substantive_facts([str(f) for f in facts], basis, candidates, open_source=key in task.open_candidate_sources):
             add(side, label, "classification_facts", f"{label}事实仅为项目编号、分数、方向标签、照抄依据或与依据无关的空泛句子，不能证明业务分类", f"按{label}原文改写为 维度:具体业务内容 或与原文有实质重合的业务片段；确无依据则quality填invalid并留空事实")
 
-    summary_allowed = set(task.candidate_item_ids or (task.system_item_id,)) if task.summary_candidate_item_ids is None else set(task.summary_candidate_item_ids)
-    account_allowed = set(task.candidate_item_ids or (task.system_item_id,)) if task.account_path_candidate_item_ids is None else set(task.account_path_candidate_item_ids)
-    inspect_source("summary", "summary", "摘要侧", summary_allowed)
-    inspect_source("account_path", "account_path", "科目路径侧", account_allowed)
+    task_direction = _task_cash_direction(task)
+    item_directions = _leaf_item_directions()
+    suggested_pool = {
+        item_id
+        for item_id in valid_item_ids
+        if _candidates_match_direction((item_id,), task_direction, item_directions)
+    }
+    original_pool = set(task.candidate_item_ids or (task.system_item_id,))
+    for side_ids in (task.summary_candidate_item_ids, task.account_path_candidate_item_ids):
+        if side_ids:
+            original_pool.update(side_ids)
+    suggested_pool.update(item_id for item_id in original_pool if item_id in valid_item_ids)
+    inspect_source("summary", "summary", "摘要侧", suggested_pool)
+    inspect_source("account_path", "account_path", "科目路径侧", suggested_pool)
     if payload.get("direction_status") not in {"compatible", "incompatible"}:
         add("top", "整体", "direction_status", "方向状态取值非法", "direction_status填compatible或incompatible")
     expected_round = (
@@ -1106,24 +1186,10 @@ def _effective_source_quality(
 ) -> EvidenceQuality:
     if _normalized_basis_text(basis) in _WEAK_BASIS_TERMS and quality > EvidenceQuality.WEAK:
         return EvidenceQuality.WEAK
-    if source.value in open_sources and quality > EvidenceQuality.WEAK:
-        return EvidenceQuality.WEAK
     return quality
 
 
 def recalculate_ai_evidence(result: StructuredAIResult, *, strict_open: bool = False):
-    summary_quality = _effective_source_quality(
-        result.summary.quality,
-        result.summary.basis_text,
-        EvidenceSource.SUMMARY,
-        result.open_candidate_sources,
-    )
-    account_quality = _effective_source_quality(
-        result.account_path.quality,
-        result.account_path.basis_text,
-        EvidenceSource.ACCOUNT_PATH,
-        result.open_candidate_sources,
-    )
     summary_facts = _substantive_facts(
         result.summary.classification_facts,
         result.summary.basis_text,
@@ -1137,6 +1203,18 @@ def recalculate_ai_evidence(result: StructuredAIResult, *, strict_open: bool = F
         result.account_path.candidate_item_ids,
         open_source=EvidenceSource.ACCOUNT_PATH.value in result.open_candidate_sources,
         strict_open=strict_open,
+    )
+    summary_quality = _effective_source_quality(
+        result.summary.quality,
+        result.summary.basis_text,
+        EvidenceSource.SUMMARY,
+        result.open_candidate_sources,
+    )
+    account_quality = _effective_source_quality(
+        result.account_path.quality,
+        result.account_path.basis_text,
+        EvidenceSource.ACCOUNT_PATH,
+        result.open_candidate_sources,
     )
     summary = EvidenceSourceAssessment(
         EvidenceSource.SUMMARY,

@@ -2,13 +2,32 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 
+DICTIONARY_MATCHING_ENV = "CAS_CASHFLOW_DICTIONARY_MATCHING"
+_MATCHING_ON_VALUES = frozenset({"", "1", "true", "on", "enabled", "yes"})
+_MATCHING_OFF_VALUES = frozenset({"0", "false", "off", "disabled", "no"})
+
+
 class RuleRegistryError(ValueError):
     """规则中心结构、引用或规则编号不合法。"""
+
+
+def dictionary_matching_enabled(environ: Mapping[str, str] | None = None) -> bool:
+    env = os.environ if environ is None else environ
+    raw = str(env.get(DICTIONARY_MATCHING_ENV, "")).strip().lower()
+    if raw in _MATCHING_ON_VALUES:
+        return True
+    if raw in _MATCHING_OFF_VALUES:
+        return False
+    raise ValueError(
+        f"非法词典匹配开关 {DICTIONARY_MATCHING_ENV}={raw}，仅支持 1/0、on/off、true/false"
+    )
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -383,12 +402,27 @@ def _validate_registry(
             or any(type(relations.get(key)) is not int or not 1 <= relations[key] <= 100_000
                    for key in ("max_search_states", "max_relation_rows"))
             or any(not isinstance(relations.get(key), list) or not relations[key]
-                   for key in ("payroll_accounts", "payroll_terms", "settlement_accounts", "accrual_terms", "accrual_account_pairs"))):
-        raise RuleRegistryError("业务关系规则缺少版本、关系词或受控搜索上限")
+                   for key in ("payroll_accounts", "settlement_accounts", "accrual_account_pairs"))):
+        raise RuleRegistryError("业务关系规则缺少版本、正式账户关系或受控搜索上限")
+    summary_words = payloads.get("summary_semantics", {}).get("summary_structure_terms")
+    account_words = payloads.get("account_semantics", {}).get("account_structure_terms")
+    if (not isinstance(summary_words, dict)
+            or any(key not in summary_words for key in ("internal_transfer_summary_terms", "noncash_summary_terms", "accrual_terms", "payroll_terms", "on_behalf_pattern", "deduction_object_pattern"))
+            or not isinstance(account_words, dict)
+            or any(key not in account_words for key in ("principal_account_terms", "interest_account_terms", "vat_account_terms"))):
+        raise RuleRegistryError("摘要/科目词典缺少归集的结构推断词分组")
+
+
+_REGISTRY_CACHE: dict[tuple[Path, bool], RuleRegistry] = {}
 
 
 def load_rule_registry(project_root: Path) -> RuleRegistry:
+    enabled = dictionary_matching_enabled()
     root = Path(project_root).resolve()
+    cache_key = (root, enabled)
+    cached = _REGISTRY_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     references = root / "references"
     manifest_path = references / "规则中心清单.json"
     manifest = _read_json(manifest_path)
@@ -411,13 +445,16 @@ def load_rule_registry(project_root: Path) -> RuleRegistry:
         )
         digest.update(path.name.encode("utf-8"))
         digest.update(path.read_bytes())
+    digest.update(
+        f"dictionary_matching={int(enabled)}".encode("ascii")
+    )
 
     _validate_registry(root, manifest, payloads)
     evidence = payloads["evidence_and_actions"]
     special = payloads["special_and_reconciliation"]
     output = payloads["workbook_output"]
     assert isinstance(evidence, dict) and isinstance(special, dict) and isinstance(output, dict)
-    return RuleRegistry(
+    registry = RuleRegistry(
         project_root=root,
         manifest=manifest,
         payloads=payloads,
@@ -443,6 +480,8 @@ def load_rule_registry(project_root: Path) -> RuleRegistry:
         ),
         fingerprint=digest.hexdigest(),
     )
+    _REGISTRY_CACHE[cache_key] = registry
+    return registry
 
 
 def default_rule_registry() -> RuleRegistry:

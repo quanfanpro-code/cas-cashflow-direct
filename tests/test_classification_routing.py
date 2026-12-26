@@ -852,7 +852,7 @@ def test_two_applicable_company_rules_with_different_outcomes_go_to_human() -> N
         },
     ),
 )
-def test_expired_or_out_of_scope_company_rule_requires_human_decision(note) -> None:
+def test_expired_or_out_of_scope_company_rule_does_not_revive_conflict(note) -> None:
     component = cashflow_component(
         "支付设备押金",
         -50,
@@ -867,12 +867,16 @@ def test_expired_or_out_of_scope_company_rule_requires_human_decision(note) -> N
         candidate="CFO-07",
     )
 
+    baseline = route_classification_decisions(
+        (component,), (decision,), THRESHOLDS, company_notes=()
+    ).decisions[0]
     result = route_classification_decisions(
         (component,), (decision,), THRESHOLDS, company_notes=(note,)
-    )
+    ).decisions[0]
 
-    assert result.decisions[0].decision_action == "human_decision"
-    assert result.ai_tasks == ()
+    assert result.company_rule_conflict is False
+    assert result.decision_action == baseline.decision_action
+    assert result.resolved == baseline.resolved
 
 
 def test_vat_without_a_base_transaction_cannot_reclassify_a_valid_original() -> None:

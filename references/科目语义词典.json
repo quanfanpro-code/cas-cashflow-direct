@@ -1,81 +1,176 @@
 ﻿{
   "schema_version": "2.0.0",
   "说明": "节点概念不直接携带现金流项目或证据分数；完整父子路径规则形成方向候选，证据质量由固定程序计算。",
+  "entity_concept": "counterparty_entity",
   "concepts": [
     {"concept": "operating_expense_parent", "terms": ["管理费用", "销售费用", "财务费用", "研发支出", "营业外支出"]},
     {"concept": "production_parent", "terms": ["生产成本", "制造费用", "劳务成本", "合同履约成本", "主营业务成本", "其他业务成本"]},
     {"concept": "inventory_acquisition_parent", "terms": ["材料采购", "在途物资", "原材料", "委托加工物资", "周转材料", "包装物", "低值易耗品"]},
-    {"concept": "inventory_state_parent", "terms": ["库存商品", "发出商品", "在产品", "半成品", "产成品", "商品进销差价", "材料成本差异", "存货跌价准备"], "role": "neutral"},
-    {"concept": "staff_cost", "terms": ["应付职工薪酬", "工资", "薪酬", "人工", "福利", "社保", "公积金", "绩效", "工会经费", "教育经费", "劳务派遣", "离职补偿"]},
+    {"concept": "inventory_state_parent", "terms": ["库存商品", "发出商品", "在产品", "半成品", "产成品"], "role": "neutral"},
+    {"concept": "inventory_adjustment_parent", "terms": ["商品进销差价", "材料成本差异", "存货跌价准备"], "role": "neutral"},
+    {"concept": "staff_cost", "terms": ["应付职工薪酬", "工资", "薪酬", "人工", "福利", "社保", "公积金", "绩效", "工会经费", "教育经费", "劳务派遣", "离职补偿"], "exclude_terms": ["人工智能", "人工合成", "福利院"]},
     {"concept": "long_asset_parent", "terms": ["固定资产", "无形资产", "在建工程", "开发支出", "投资性房地产"]},
-    {"concept": "long_asset_detail", "terms": ["设备", "电梯", "机器", "车辆", "运输工具", "房屋", "建筑", "工程", "生产线", "厂房", "软件", "专利", "土地使用权"]},
+    {"concept": "long_asset_detail", "terms": ["设备", "电梯", "机器", "车辆", "运输工具", "房屋", "建筑", "工程", "生产线", "厂房", "车间", "服务器", "软件", "专利", "土地使用权"]},
     {"concept": "engineering_payment", "terms": ["工程款", "设备款", "购置款", "建造款", "安装改造费", "搬迁改造费", "改造款", "安装费"]},
+    {"concept": "explicit_asset_payment", "terms": ["应付设备款", "预付设备款", "设备购置款", "设备采购款", "设备安装费", "工程安装费", "工程进度款"]},
+    {"concept": "asset_or_project_payment", "terms": ["工程款", "设备款", "购置款", "建造款", "安装改造费", "搬迁改造费", "改造款", "安装费", "采购款"]},
     {"concept": "repair", "terms": ["维修", "修理", "修缮", "维护", "保养"]},
-    {"concept": "non_cash", "terms": ["折旧", "摊销", "结转", "计提", "减值", "转销", "领用", "出库", "入库", "完工", "成本分配", "费用分配", "制造费用分配", "分摊", "盘盈", "盘亏"]},
+    {"concept": "repair_fee", "terms": ["维修费", "修理费", "修缮费", "维护费", "保养费"], "role": "neutral"},
+    {"concept": "non_cash", "terms": ["折旧", "摊销", "结转", "减值", "转销", "领用", "出库", "完工", "成本分配", "费用分配", "制造费用分配", "分摊", "盘盈", "盘亏", "计提"], "exclude_terms": ["已计提"]},
+    {"concept": "accrual_arrival_marker", "terms": ["已入库", "入库", "已计提"], "role": "neutral"},
     {"concept": "purchase_inventory", "terms": ["材料款", "商品款", "采购款", "商品采购", "包装物采购", "外购商品", "货款", "物料", "辅材", "钢材", "产品材料", "直接材料", "材料费", "物料消耗"]},
     {"concept": "operating_expense_detail", "terms": ["办公", "差旅", "交通", "住宿", "物流", "快递", "审计", "咨询", "中介", "招待", "广告", "会务", "会议", "试验", "检测", "检验", "鉴定费", "计量", "认证", "燃料", "水费", "电费", "油费", "停车", "路桥", "安全生产", "环保", "手续费", "服务费", "培训费", "评审费", "专家费", "设计费", "招聘费", "订阅费", "电话费", "装订费", "装卸费", "售后服务", "招投标费", "董事会费"]},
     {"concept": "production_service_detail", "terms": ["外协加工费", "委外加工费", "外协加工", "委外加工", "委托加工", "加工费", "外包服务费", "外部劳务费", "外部履约服务费", "直接履约服务费", "外部试验费", "外部检测费", "外部检验费", "外部鉴定费"]},
-    {"concept": "production_input_detail", "terms": ["生产用电费", "生产用水费", "生产用燃料", "生产检测费", "生产检验费", "燃料动力费", "燃动费"]},
+    {"concept": "production_input_detail", "terms": ["生产用电费", "生产用水费", "生产用燃料", "生产检测费", "生产检验费", "燃料动力费", "燃动费", "电费", "水费"]},
     {"concept": "sales_business", "terms": ["主营业务收入", "销售收入", "应收货款", "应收账款", "预收账款", "合同负债"]},
+    {"concept": "sale_action", "terms": ["销售商品", "销售货款", "销售设备", "销售材料", "产品销售"], "role": "neutral"},
+    {"concept": "asset_disposal_marker", "terms": ["处置固定资产", "固定资产处置", "处置设备", "处置车辆", "处置房产"], "role": "neutral"},
     {"concept": "trade_payable", "terms": ["应付账款", "预付账款", "应付商品款"]},
     {"concept": "tax_parent", "terms": ["应交税费", "税金及附加"]},
-    {"concept": "vat_tax", "terms": ["增值税", "进项税", "销项税", "待抵扣税"]},
+    {"concept": "vat_tax", "terms": ["增值税", "进项税", "销项税", "待抵扣税"], "exclude_terms": ["土地增值税", "增值税附加", "增值税附征"]},
     {"concept": "individual_tax", "terms": ["个人所得税", "个税"]},
-    {"concept": "other_tax", "terms": ["企业所得税", "房产税", "土地使用税", "印花税", "车船税", "城建税", "城市维护建设税", "教育费附加", "地方教育附加", "环境保护税", "环保税"]},
+    {"concept": "other_tax", "terms": ["企业所得税", "房产税", "土地使用税", "印花税", "车船税", "城建税", "城市维护建设税", "教育费附加", "地方教育附加", "环境保护税", "环保税", "土地增值税", "增值税附加", "增值税附征"]},
     {"concept": "borrowing_principal", "terms": ["短期借款", "长期借款", "借款本金"]},
-    {"concept": "interest_payment", "terms": ["应付利息", "利息支出", "借款利息"]},
-    {"concept": "bank_interest_income", "terms": ["利息收入", "存款利息"]},
+    {"concept": "staff_payable_parent", "terms": ["应付职工薪酬"]},
+    {"concept": "interest_payment", "terms": ["应付利息", "利息支出", "借款利息", "应计利息"], "exclude_terms": ["利息收入", "存款利息", "非借款利息"]},
+    {"concept": "borrowing_interest_detail", "terms": ["利息"], "exclude_terms": ["利息收入", "存款利息", "非借款利息", "应收利息"]},
+    {"concept": "borrowing_interest", "terms": ["借款利息"]},
+    {"concept": "interest_income", "terms": ["利息收入"]},
+    {"concept": "bank_deposit_parent", "terms": ["银行存款"], "role": "neutral"},
+    {"concept": "bank_interest_income", "terms": ["存款利息", "费用利息"]},
     {"concept": "investment_principal", "terms": ["长期股权投资", "交易性金融资产", "债权投资", "投资款"]},
     {"concept": "investment_income", "terms": ["投资收益", "股利收入", "分红收入"]},
+    {"concept": "dividend_receivable", "terms": ["应收股利"]},
     {"concept": "capital_principal", "terms": ["实收资本", "股本", "资本公积", "增资款"]},
     {"concept": "repurchase_obligation", "terms": ["限制性股票回购义务", "回购义务", "股份回购"]},
     {"concept": "penalty", "terms": ["罚款", "滞纳金", "违约金"]},
-    {"concept": "employee_advance", "terms": ["备用金", "员工借支", "个人往来"]},
-    {"concept": "deposit", "terms": ["保证金", "押金"]},
+    {"concept": "employee_advance", "terms": ["备用金", "员工借支"]},
+    {"concept": "deposit", "terms": ["保证金", "押金", "质保金"]},
+    {"concept": "deposit_context_marker", "terms": ["融资", "筹资", "投资保证金", "投资押金"], "role": "neutral"},
     {"concept": "other_receivable_payable", "terms": ["其他应收款", "其他应付款"]},
     {"concept": "asset_disposal_clearing", "terms": ["固定资产清理"]},
     {"concept": "accrual_marker", "terms": ["暂估", "暂记"]},
-    {"concept": "settlement_marker", "terms": ["往来款", "结算款"]},
+    {"concept": "settlement_marker", "terms": ["往来款", "结算款", "个人往来"]},
     {"concept": "operating_receivable_payable", "terms": ["日常往来", "经营往来"]},
     {"concept": "staff_detail", "terms": ["生产人员", "一线人员", "车间人员", "行政人员", "管理人员"]},
     {"concept": "expense_cost_layer", "terms": ["费用化支出", "直接费用", "间接费用", "直接投入", "间接成本", "研发成本", "硬件成本", "预防成本", "鉴定成本"], "role": "neutral"},
+    {"concept": "capitalized_expenditure", "terms": ["资本化支出"], "role": "neutral"},
+    {"concept": "construction_in_progress_parent", "terms": ["在建工程"]},
+    {"concept": "inventory_goods_parent", "terms": ["库存商品"], "role": "neutral"},
+    {"concept": "self_use_asset_marker", "terms": ["本企业自用", "本公司自用"], "exclude_terms": ["非本企业自用", "非本公司自用", "非供本企业自用", "非供本公司自用", "不供本企业自用", "不供本公司自用"]},
+    {"concept": "interest_receivable_parent", "terms": ["应收利息"], "role": "neutral"},
     {"concept": "note_parent", "terms": ["应收票据", "应付票据"]},
+    {"concept": "note_receivable", "terms": ["应收票据"]},
+    {"concept": "note_payable", "terms": ["应付票据"]},
     {"concept": "note_type", "terms": ["银行承兑汇票", "商业承兑汇票"], "role": "neutral"},
     {"concept": "investment_object", "terms": ["有限公司", "有限责任公司", "股份有限公司", "合伙企业", "基金", "理财产品"], "role": "neutral"},
-    {"concept": "account_qualifier", "terms": ["募集户", "募集资金账户", "一般户", "基本户"], "role": "neutral"}
+    {"concept": "account_qualifier", "terms": ["募集户", "募集资金账户", "一般户", "基本户"], "role": "neutral"},
+    {"concept": "counterparty_entity", "terms": ["有限公司", "有限责任公司", "股份有限公司", "合伙企业"], "role": "neutral"}
   ],
   "inheritance_rules": [
-    {"rule_id": "INHERIT-STAFF-DETAIL", "parent_concept": "staff_cost", "concept": "staff_detail", "terms": ["社会保险费", "养老保险", "医疗保险", "失业保险", "工伤保险", "生育保险", "养老", "医疗", "失业", "工伤", "生育", "大病医疗", "企业年金"]},
-    {"rule_id": "INHERIT-PRODUCTION-INPUT-DETAIL", "parent_concept": "production_input_detail", "concept": "production_input_detail", "terms": ["水", "电", "燃气", "动力"]}
+    {"rule_id": "INHERIT-STAFF-DETAIL", "parent_concept": "staff_cost", "concept": "staff_detail", "terms": ["社会保险费", "养老保险", "医疗保险", "失业保险", "工伤保险", "生育保险", "养老", "失业", "工伤", "生育", "大病医疗", "企业年金", "劳动保险"], "exclude_terms": ["养老服务"]},
+    {"rule_id": "INHERIT-PRODUCTION-INPUT-DETAIL", "parent_concept": "production_input_detail", "concept": "production_input_detail", "terms": ["水", "电", "水费", "电费", "燃气", "动力", "热力", "蒸汽", "电力"]}
   ],
   "path_rules": [
-    {"rule_id": "PATH-NONCASH", "require_any": ["non_cash"], "stop": true, "semantic": "非现金计提、折旧、摊销或结转"},
+    {"rule_id": "PATH-NONCASH", "require_any": ["non_cash"], "stop": true, "semantic": "非现金折旧、摊销、结转或减值"},
     {"rule_id": "PATH-ASSET-CLEARING", "require_any": ["asset_disposal_clearing"], "stop": true, "semantic": "长期资产处置清理，单凭路径不能判断收付项目"},
-    {"rule_id": "PATH-NOTE-LONG-ASSET", "require_all": ["note_parent", "note_type", "long_asset_detail", "engineering_payment"], "inflow_candidate_item_ids": ["CFI-03"], "outflow_candidate_item_ids": ["CFI-06"], "semantic": "票据结算的基础业务为长期资产购建或处置"},
-    {"rule_id": "PATH-NOTE-PURCHASE", "require_all": ["note_parent", "note_type"], "require_any": ["purchase_inventory", "inventory_acquisition_parent"], "inflow_candidate_item_ids": ["CFO-04"], "outflow_candidate_item_ids": ["CFO-04"], "semantic": "票据结算的基础业务为商品或材料采购"},
-    {"rule_id": "PATH-NOTE-SETTLEMENT", "require_all": ["note_parent", "note_type"], "forbid": ["long_asset_detail", "engineering_payment", "purchase_inventory", "inventory_acquisition_parent", "investment_principal", "staff_cost"], "stop": true, "semantic": "票据结算类型已识别，但单凭票据类型不能判断现金流项目"},
-    {"rule_id": "PATH-STAFF", "require_any": ["staff_cost"], "forbid": ["non_cash"], "min_levels": 2, "outflow_candidate_item_ids": ["CFO-05"], "semantic": "职工薪酬相关现金流出"},
+    {"rule_id": "PATH-NOTE-LONG-ASSET", "require_all": ["note_payable", "note_type"], "detail_any": ["engineering_payment", "long_asset_parent", "explicit_asset_payment"], "forbid": ["non_cash", "sale_action", "inventory_goods_parent", "inventory_acquisition_parent", "inventory_adjustment_parent"], "outflow_candidate_item_ids": ["CFI-06"], "semantic": "应付票据结算的基础业务为购建长期资产"},
+    {"rule_id": "PATH-NOTE-LONG-ASSET-DISPOSAL", "require_all": ["note_receivable", "note_type"], "detail_any": ["asset_disposal_marker"], "forbid": ["non_cash"], "inflow_candidate_item_ids": ["CFI-03"], "semantic": "应收票据结算的基础业务为明确处置长期资产"},
+    {"rule_id": "PATH-NOTE-PURCHASE", "require_all": ["note_payable", "note_type"], "require_any": ["purchase_inventory", "inventory_acquisition_parent", "inventory_goods_parent"], "forbid": ["non_cash", "long_asset_parent", "inventory_adjustment_parent"], "outflow_candidate_item_ids": ["CFO-04"], "semantic": "应付票据结算的基础业务为商品或材料采购"},
+    {"rule_id": "PATH-NOTE-SALE-GOODS", "require_all": ["note_receivable", "note_type"], "detail_any": ["sale_action", "sales_business"], "forbid": ["non_cash", "asset_disposal_marker"], "inflow_candidate_item_ids": ["CFO-01"], "semantic": "应收票据结算的基础业务为商品销售收款"},
+    {"rule_id": "PATH-NOTE-SETTLEMENT", "require_all": ["note_parent", "note_type"], "forbid": ["long_asset_detail", "engineering_payment", "purchase_inventory", "inventory_acquisition_parent", "investment_principal", "staff_cost", "non_cash", "deposit", "borrowing_principal", "interest_payment", "sales_business", "sale_action", "capital_principal", "penalty"], "semantic": "票据结算类型已识别，单凭票据类型不指定现金流项目"},
+    {"rule_id": "PATH-STAFF-CONSTRUCTION", "level1_any": ["staff_payable_parent", "construction_in_progress_parent"], "require_all": ["long_asset_parent", "staff_cost"], "forbid": ["non_cash"], "min_levels": 2, "outflow_candidate_item_ids": ["CFI-06"], "semantic": "自建工程或应付职工薪酬下的工程人员工资对应长期资产购建"},
+    {"rule_id": "PATH-STAFF", "require_any": ["staff_cost"], "forbid": ["non_cash"], "level1_forbid": ["long_asset_parent"], "detail_forbid": ["long_asset_parent"], "min_levels": 2, "outflow_candidate_item_ids": ["CFO-05"], "semantic": "职工薪酬相关现金流出"},
     {"rule_id": "PATH-PRODUCTION-SERVICE", "level1_any": ["production_parent"], "require_any": ["production_service_detail"], "forbid": ["non_cash", "staff_cost"], "min_levels": 2, "outflow_candidate_item_ids": ["CFO-04"], "semantic": "完整成本路径显示为外购生产或履约服务"},
     {"rule_id": "PATH-PRODUCTION-INPUT", "level1_any": ["production_parent"], "require_any": ["production_input_detail"], "forbid": ["non_cash", "staff_cost"], "min_levels": 2, "outflow_candidate_item_ids": ["CFO-04"], "semantic": "完整成本路径显示为外购生产投入"},
-    {"rule_id": "PATH-OPERATING-EXPENSE", "level1_any": ["operating_expense_parent"], "forbid": ["non_cash", "staff_cost", "interest_payment", "bank_interest_income", "investment_principal", "investment_income", "production_service_detail"], "min_levels": 2, "inflow_candidate_item_ids": ["CFO-03"], "outflow_candidate_item_ids": ["CFO-07"], "semantic": "日常经营费用往来"},
+    {"rule_id": "PATH-OPERATING-EXPENSE", "level1_any": ["operating_expense_parent"], "forbid": ["non_cash", "staff_cost", "interest_payment", "bank_interest_income", "investment_principal", "investment_income", "capitalized_expenditure"], "min_levels": 2, "inflow_candidate_item_ids": ["CFO-03"], "outflow_candidate_item_ids": ["CFO-07"], "semantic": "日常经营费用往来"},
     {"rule_id": "PATH-PRODUCTION-INVENTORY", "level1_any": ["production_parent"], "require_any": ["purchase_inventory"], "forbid": ["non_cash", "staff_cost"], "min_levels": 2, "outflow_candidate_item_ids": ["CFO-04"], "semantic": "生产所需商品或材料采购"},
-    {"rule_id": "PATH-LONG-ASSET", "level1_any": ["long_asset_parent"], "forbid": ["non_cash", "repair"], "inflow_candidate_item_ids": ["CFI-03"], "outflow_candidate_item_ids": ["CFI-06"], "semantic": "长期资产购建或处置"},
-    {"rule_id": "PATH-LONG-ASSET-PAYABLE", "require_all": ["long_asset_detail", "engineering_payment"], "forbid": ["operating_expense_parent", "production_parent", "non_cash", "repair"], "min_levels": 2, "inflow_candidate_item_ids": ["CFI-03"], "outflow_candidate_item_ids": ["CFI-06"], "semantic": "完整往来路径显示为长期资产购建或处置"},
-    {"rule_id": "PATH-INVENTORY-ACQUISITION", "level1_any": ["inventory_acquisition_parent"], "forbid": ["non_cash", "staff_cost", "long_asset_detail"], "min_levels": 2, "outflow_candidate_item_ids": ["CFO-04"], "semantic": "直接存货入口科目已显示为外购材料、商品或加工服务，无需重复出现采购字样"},
-    {"rule_id": "PATH-INVENTORY-STATE-PURCHASE", "level1_any": ["inventory_state_parent"], "require_any": ["purchase_inventory"], "forbid": ["non_cash", "staff_cost", "long_asset_detail"], "min_levels": 2, "outflow_candidate_item_ids": ["CFO-04"], "semantic": "存货状态科目下的明细显示为外购商品或材料"},
-    {"rule_id": "PATH-SALES", "level1_any": ["sales_business"], "forbid": ["non_cash"], "inflow_candidate_item_ids": ["CFO-01"], "outflow_candidate_item_ids": ["CFO-01"], "semantic": "销售商品或提供劳务相关收款、退款"},
-    {"rule_id": "PATH-TRADE-PURCHASE", "level1_any": ["trade_payable"], "require_any": ["purchase_inventory", "inventory_acquisition_parent", "production_service_detail"], "forbid": ["non_cash", "long_asset_detail", "engineering_payment"], "min_levels": 2, "inflow_candidate_item_ids": ["CFO-04"], "outflow_candidate_item_ids": ["CFO-04"], "semantic": "购买商品或接受劳务相关付款、退款"},
+    {"rule_id": "PATH-LONG-ASSET", "level1_any": ["long_asset_parent"], "forbid": ["non_cash", "repair_fee", "staff_cost"], "detail_forbid": ["deposit"], "inflow_candidate_item_ids": ["CFI-03"], "outflow_candidate_item_ids": ["CFI-06"], "semantic": "长期资产购建或处置"},
+    {"rule_id": "PATH-LONG-ASSET-PAYABLE", "level1_any": ["trade_payable"], "distinct_evidence": [["long_asset_parent", "long_asset_detail"], ["asset_or_project_payment"]], "forbid": ["non_cash", "repair_fee", "inventory_goods_parent", "inventory_acquisition_parent", "staff_cost"], "min_levels": 2, "inflow_candidate_item_ids": ["CFI-03"], "outflow_candidate_item_ids": ["CFI-06"], "semantic": "往来科目下级分层显示购建长期资产对象与款项"},
+    {"rule_id": "PATH-LONG-ASSET-PAYABLE-TERM", "level1_any": ["trade_payable"], "detail_any": ["explicit_asset_payment"], "forbid": ["non_cash", "repair_fee", "inventory_goods_parent", "inventory_acquisition_parent"], "min_levels": 2, "inflow_candidate_item_ids": ["CFI-03"], "outflow_candidate_item_ids": ["CFI-06"], "semantic": "往来科目下级明确记载长期资产应付款项"},
+    {"rule_id": "PATH-LONG-ASSET-PAYABLE-OBJECT", "level1_any": ["trade_payable"], "require_any": ["long_asset_parent"], "forbid": ["non_cash", "repair_fee", "staff_cost", "inventory_goods_parent", "inventory_acquisition_parent", "inventory_adjustment_parent"], "min_levels": 3, "inflow_candidate_item_ids": ["CFI-03"], "outflow_candidate_item_ids": ["CFI-06"], "semantic": "往来科目下明确长期资产层级及后续对象或款项显示资产购建"},
+    {"rule_id": "PATH-INVENTORY-ACQUISITION", "level1_any": ["inventory_acquisition_parent"], "forbid": ["non_cash", "staff_cost", "inventory_adjustment_parent"], "outflow_candidate_item_ids": ["CFO-04"], "semantic": "直接存货入口科目已显示为外购材料、商品或加工服务，无需重复出现采购字样"},
+    {"rule_id": "PATH-INVENTORY-STATE-PURCHASE", "level1_any": ["inventory_state_parent"], "require_any": ["purchase_inventory"], "forbid": ["non_cash", "staff_cost", "inventory_adjustment_parent"], "min_levels": 2, "outflow_candidate_item_ids": ["CFO-04"], "semantic": "存货状态科目下的明细显示为外购商品或材料"},
+    {"rule_id": "PATH-INVENTORY-GOODS-PURCHASE", "level1_any": ["inventory_goods_parent"], "forbid": ["non_cash", "staff_cost", "self_use_asset_marker", "inventory_adjustment_parent"], "min_levels": 2, "outflow_candidate_item_ids": ["CFO-04"], "semantic": "库存商品下的存货明细对应经营采购，裸设备或设备款不改变货物属性"},
+    {"rule_id": "PATH-SALE-OF-LONG-ASSET", "level1_any": ["sales_business"], "require_any": ["asset_disposal_marker"], "forbid": ["non_cash"], "inflow_candidate_item_ids": ["CFI-03"], "semantic": "销售及往来科目明细明确处置长期资产"},
+    {"rule_id": "PATH-SALES", "level1_any": ["sales_business"], "forbid": ["non_cash", "asset_disposal_marker"], "inflow_candidate_item_ids": ["CFO-01"], "outflow_candidate_item_ids": ["CFO-01"], "semantic": "销售商品或提供劳务相关收款、退款"},
+    {"rule_id": "PATH-TRADE-PURCHASE", "level1_any": ["trade_payable"], "require_any": ["purchase_inventory", "inventory_acquisition_parent", "production_service_detail", "inventory_state_parent"], "forbid": ["non_cash", "long_asset_parent", "engineering_payment", "inventory_adjustment_parent"], "min_levels": 2, "inflow_candidate_item_ids": ["CFO-04"], "outflow_candidate_item_ids": ["CFO-04"], "semantic": "购买商品或接受劳务相关付款、退款"},
+    {"rule_id": "PATH-TRADE-GOODS-PURCHASE", "level1_any": ["trade_payable"], "require_any": ["inventory_goods_parent", "inventory_acquisition_parent"], "forbid": ["non_cash", "staff_cost", "long_asset_parent", "inventory_adjustment_parent", "self_use_asset_marker"], "min_levels": 2, "inflow_candidate_item_ids": ["CFO-04"], "outflow_candidate_item_ids": ["CFO-04"], "semantic": "往来科目下明确库存商品或原材料对象时货物属性压过设备款或设备采购款"},
     {"rule_id": "PATH-TAX", "level1_any": ["tax_parent"], "require_any": ["other_tax"], "forbid": ["vat_tax", "individual_tax", "non_cash"], "min_levels": 2, "inflow_candidate_item_ids": ["CFO-02"], "outflow_candidate_item_ids": ["CFO-06"], "semantic": "可独立判断税种的税费收付"},
-    {"rule_id": "PATH-BORROWING", "require_any": ["borrowing_principal"], "forbid": ["non_cash", "interest_payment"], "inflow_candidate_item_ids": ["CFF-02"], "outflow_candidate_item_ids": ["CFF-04"], "semantic": "借款本金取得或偿还"},
-    {"rule_id": "PATH-INTEREST-PAYMENT", "require_any": ["interest_payment"], "forbid": ["non_cash"], "outflow_candidate_item_ids": ["CFF-05"], "semantic": "偿付借款利息"},
+    {"rule_id": "PATH-BORROWING-INTEREST-DETAIL", "level1_any": ["borrowing_principal"], "detail_any": ["borrowing_interest_detail"], "min_levels": 2, "forbid": ["non_cash", "interest_income"], "outflow_candidate_item_ids": ["CFF-05"], "semantic": "借款父级下的利息明细对应偿付借款利息"},
+    {"rule_id": "PATH-BORROWING", "level1_any": ["borrowing_principal"], "forbid": ["non_cash", "interest_payment", "borrowing_interest_detail", "deposit"], "inflow_candidate_item_ids": ["CFF-02"], "outflow_candidate_item_ids": ["CFF-04"], "semantic": "本企业借款负债本金取得或偿还"},
+    {"rule_id": "PATH-INTEREST-PAYMENT", "require_any": ["interest_payment"], "forbid": ["non_cash", "investment_principal", "interest_receivable_parent"], "outflow_candidate_item_ids": ["CFF-05"], "semantic": "偿付借款利息"},
     {"rule_id": "PATH-BANK-INTEREST", "require_any": ["bank_interest_income"], "forbid": ["interest_payment", "non_cash"], "inflow_candidate_item_ids": ["CFO-03"], "semantic": "银行存款利息收入"},
-    {"rule_id": "PATH-INVESTMENT-PRINCIPAL", "require_any": ["investment_principal"], "forbid": ["non_cash"], "inflow_candidate_item_ids": ["CFI-01"], "outflow_candidate_item_ids": ["CFI-07"], "semantic": "投资本金收回或支付"},
-    {"rule_id": "PATH-INVESTMENT-INCOME", "require_any": ["investment_income"], "forbid": ["non_cash"], "inflow_candidate_item_ids": ["CFI-02"], "semantic": "取得投资收益"},
-    {"rule_id": "PATH-CAPITAL", "require_any": ["capital_principal"], "forbid": ["non_cash"], "inflow_candidate_item_ids": ["CFF-01"], "outflow_candidate_item_ids": ["CFF-06"], "semantic": "权益资本投入或退回"},
+    {"rule_id": "PATH-SINGLE-NODE-FINANCE-INTEREST", "max_levels": 1, "require_all": ["operating_expense_parent", "interest_income"], "forbid": ["investment_principal", "investment_income", "interest_payment"], "inflow_candidate_item_ids": ["CFO-03"], "semantic": "财务费用单段明细中的利息收入往来"},
+    {"rule_id": "PATH-DEPOSIT-INTEREST", "level1_any": ["bank_deposit_parent"], "detail_any": ["interest_income"], "forbid": ["interest_payment", "non_cash"], "inflow_candidate_item_ids": ["CFO-03"], "semantic": "银行存款科目下的利息收入"},
+    {"rule_id": "PATH-INTEREST-INCOME", "level1_any": ["other_receivable_payable", "investment_principal", "investment_income"], "detail_any": ["interest_income"], "forbid": ["non_cash"], "inflow_candidate_item_ids": ["CFI-02"], "semantic": "借款或投资相关的利息收入收款"},
+    {"rule_id": "PATH-INVESTMENT-PRINCIPAL", "require_any": ["investment_principal"], "level1_forbid": ["capital_principal"], "forbid": ["non_cash", "investment_income", "interest_income", "interest_payment", "dividend_receivable", "repurchase_obligation"], "inflow_candidate_item_ids": ["CFI-01"], "outflow_candidate_item_ids": ["CFI-07"], "semantic": "投资本金收回或支付"},
+    {"rule_id": "PATH-INVESTMENT-INCOME", "require_any": ["investment_income", "dividend_receivable"], "forbid": ["non_cash"], "inflow_candidate_item_ids": ["CFI-02"], "semantic": "取得投资收益或应收股利收款"},
+    {"rule_id": "PATH-CAPITAL", "require_any": ["capital_principal"], "level1_forbid": ["investment_principal", "tax_parent", "other_receivable_payable", "repurchase_obligation"], "forbid": ["non_cash"], "inflow_candidate_item_ids": ["CFF-01"], "outflow_candidate_item_ids": ["CFF-06"], "semantic": "权益资本投入或退回"},
     {"rule_id": "PATH-REPURCHASE", "require_any": ["repurchase_obligation"], "forbid": ["non_cash"], "outflow_candidate_item_ids": ["CFF-06"], "semantic": "股份回购相关现金流出"},
     {"rule_id": "PATH-PENALTY", "require_any": ["penalty"], "forbid": ["non_cash"], "inflow_candidate_item_ids": ["CFO-03"], "outflow_candidate_item_ids": ["CFO-07"], "semantic": "经营罚款、滞纳金或违约金"},
     {"rule_id": "PATH-EMPLOYEE-ADVANCE", "require_any": ["employee_advance"], "forbid": ["non_cash"], "inflow_candidate_item_ids": ["CFO-03"], "outflow_candidate_item_ids": ["CFO-07"], "semantic": "员工备用金或借支往来"},
     {"rule_id": "PATH-OPERATING-RECEIVABLE-PAYABLE", "require_all": ["other_receivable_payable", "operating_receivable_payable"], "forbid": ["non_cash"], "min_levels": 2, "inflow_candidate_item_ids": ["CFO-03"], "outflow_candidate_item_ids": ["CFO-07"], "semantic": "明确为日常经营的其他往来"},
-    {"rule_id": "PATH-DEPOSIT", "require_any": ["deposit"], "forbid": ["non_cash"], "inflow_candidate_item_ids": ["CFO-03"], "outflow_candidate_item_ids": ["CFO-07"], "semantic": "未显示长期资产或筹资属性的保证金、押金往来"}
-  ]
+    {"rule_id": "PATH-DEPOSIT", "require_any": ["deposit"], "detail_any": ["deposit"], "min_levels": 2, "forbid": ["non_cash", "long_asset_parent", "long_asset_detail", "engineering_payment", "borrowing_principal", "investment_principal", "deposit_context_marker"], "inflow_candidate_item_ids": ["CFO-03"], "outflow_candidate_item_ids": ["CFO-07"], "semantic": "未显示长期资产或筹资属性的保证金、押金往来"}
+  ],
+  "path_contradiction_rules": [
+    {"rule_id": "CONTRA-INVENTORY-GOODS-SELF-USE-ASSET", "parent_concept": "inventory_goods_parent", "child_concept": "self_use_asset_marker", "child_also": ["long_asset_parent"], "min_child_level": 1, "description": "转售存货与自用固定资产属性矛盾：上级科目为库存商品等转售存货对象，下级明细却明确记载供本企业自用的固定资产，请核实资产实际用途并决定现金流项目"},
+    {"rule_id": "CONTRA-OPERATING-CURRENT-LOAN-INTEREST", "parent_concept": "operating_receivable_payable", "child_concept": "borrowing_interest", "min_child_level": 1, "description": "经营往来与借款利息业务性质矛盾：上级明细明确为日常经营往来，下级明细却明确为借款利息，请核实款项实际性质并决定现金流项目"}
+  ],
+  "negation_matching": {
+    "prefixes": [
+      "非"
+    ]
+  },
+  "account_structure_terms": {
+    "principal_account_terms": [
+      "借款",
+      "债务"
+    ],
+    "interest_account_terms": [
+      "利息"
+    ],
+    "vat_account_terms": [
+      "进项税",
+      "销项税"
+    ],
+    "restricted_terms": [
+      "受限",
+      "冻结",
+      "保证金",
+      "质押",
+      "监管"
+    ],
+    "individual_tax_terms": [
+      "个人所得税",
+      "个税"
+    ],
+    "individual_tax_object_terms": [
+      "工资",
+      "薪酬",
+      "职工",
+      "员工",
+      "奖金",
+      "分红",
+      "股利",
+      "劳务报酬"
+    ]
+  },
+  "keyword_matching": {
+    "environment_variable": "CAS_CASHFLOW_DICTIONARY_MATCHING",
+    "default_enabled": true,
+    "matching_fields": [
+      "concepts.terms",
+      "inheritance_rules.terms"
+    ],
+    "business_concept_fields": [
+      "concepts.concept",
+      "inheritance_rules.concept",
+      "inheritance_rules.parent_concept"
+    ],
+    "combination_rule_fields": [
+      "path_rules"
+    ],
+    "note": "concepts.terms 与 inheritance_rules.terms 为可整体停用的关键词匹配层；停用后词条原样保留，概念枚举、继承概念与路径组合规则不删除。"
+  }
 }

@@ -24,6 +24,7 @@ from cashflow_direct.account_mapping import (
 from cashflow_direct.account_dictionary import (
     AccountDictionary,
     AccountNodeConcept,
+    AccountPathContradiction,
     AccountPathRelation,
     AccountPathSemanticResult,
     AccountPathSlot,
@@ -363,11 +364,14 @@ def _confirmed_structure_vouchers(state: Mapping[str, object]) -> set[str]:
                     continue
                 if isinstance(v, (Mapping, list, tuple)) and not v:
                     continue
-                # Agent自拟方案须含非空业务组，防止伪造空确认绕过结构待办门禁
+                # Agent自拟方案须含非空业务组或已核验内部划转现金行，防止伪造空确认绕过门禁
                 if key == "component_structure_agent_plans" and (
                     not isinstance(v, Mapping)
-                    or not isinstance(v.get("business_groups"), (list, tuple))
-                    or not v["business_groups"]
+                    or not (
+                        isinstance(v.get("business_groups"), (list, tuple)) and v["business_groups"]
+                        or isinstance(v.get("internal_transfer_entry_ids"), (list, tuple))
+                        and v["internal_transfer_entry_ids"]
+                    )
                 ):
                     continue
                 confirmed.add(str(k))
@@ -906,6 +910,47 @@ def build_short_progress(state: Mapping[str, object], run_dir: Path | None = Non
         next_step = structure_hint
     else:
         next_step = stage_hint
+    unresolved_contradictions = [
+        item
+        for item in decisions
+        if not item.get("resolved") and not item.get("excluded")
+        and tuple(item.get("account_contradictions") or ())
+    ]
+    if unresolved_contradictions:
+        detail_texts = list(
+            dict.fromkeys(
+                str(reason)
+                for item in unresolved_contradictions
+                for reason in (item.get("account_contradictions") or ())
+                if reason
+            )
+        )
+        shown = detail_texts[:10]
+        more = (
+            f"等{len(detail_texts)}处矛盾" if len(detail_texts) > len(shown) else ""
+        )
+        summary["account_nature_contradictions"] = [
+            {
+                "component_id": item.get("component_id", ""),
+                "contradictions": list(item.get("account_contradictions") or ()),
+                "reason": item.get("reason", ""),
+            }
+            for item in unresolved_contradictions
+        ]
+        contradiction_action = (
+            "当前阶段为 waiting_human，建议在 finalize 前执行 confirm-manual 记录人工决定，也可在底稿中确认"
+            if stage == "waiting_human"
+            else "请用户先作出决定（可在底稿中确认，或在支持的阶段执行 confirm-manual）"
+        )
+        contradiction_notice = (
+            f"重大异常提醒：{len(unresolved_contradictions)}笔业务存在上下级科目业务性质矛盾，"
+            "不能自动填列、沿用、改列或交模型代决，请先展示完整路径及原因并由用户决定："
+            + "；".join(shown)
+            + more
+            + "。"
+            + contradiction_action
+        )
+        next_step = f"{contradiction_notice}；其他并行提示：{next_step}" if next_step else contradiction_notice
     summary["next_step"] = next_step
     return summary
 
@@ -935,6 +980,9 @@ def _decision_from_dict(payload: Mapping[str, object]) -> ClassificationDecision
     raw_score = data.get("evidence_score", 0)
     data["evidence_score"] = None if raw_score is None else int(raw_score)
     data["evidence_sources"] = tuple(data.get("evidence_sources", ()))
+    data["account_contradictions"] = tuple(
+        str(value) for value in (data.get("account_contradictions") or ())
+    )
     for key in (
         "candidate_item_ids",
         "summary_candidate_item_ids",
@@ -2344,6 +2392,7 @@ def _account_path_result_to_dict(
         "unresolved_slots": [asdict(item) for item in result.unresolved_slots],
         "matched_rule_ids": list(result.matched_rule_ids),
         "relations": [asdict(item) for item in result.relations],
+        "contradictions": [asdict(item) for item in result.contradictions],
     }
 
 
@@ -2392,6 +2441,20 @@ def _account_path_result_from_dict(
             )
             for item in payload.get("relations", ())
         ),
+        contradictions=tuple(
+            AccountPathContradiction(
+                str(item.get("rule_id", "")),
+                int(item.get("parent_level_index", 0)),
+                int(item.get("child_level_index", 0)),
+                str(item.get("parent_node_text", "")),
+                str(item.get("child_node_text", "")),
+                str(item.get("parent_concept", "")),
+                str(item.get("child_concept", "")),
+                str(item.get("description", "")),
+                str(item.get("explanation", "")),
+            )
+            for item in payload.get("contradictions", ())
+        ),
     )
 
 
@@ -2438,6 +2501,14 @@ def _dictionary_from_state(state: Mapping[str, object]) -> AccountDictionary:
                 str(value) for value in item.get("outflow_candidate_item_ids", ())
             ),
             quality_score=int(item.get("quality_score", 0)),
+            contradictions=tuple(
+                str(
+                    value.get("explanation", "")
+                    if isinstance(value, Mapping)
+                    else value
+                )
+                for value in item.get("contradictions", ())
+            ),
         )
         for item in valid
     )
@@ -2468,6 +2539,7 @@ def _summary_result_from_dict(payload: Mapping[str, object]) -> SummarySemanticR
                 start=int(span["start"]),
                 end=int(span["end"]),
                 source=str(span.get("source", "rule")),
+                value=str(span.get("value", "")),
             )
             for span in payload.get("spans", ())
         ),
@@ -2486,6 +2558,7 @@ def _summary_result_from_dict(payload: Mapping[str, object]) -> SummarySemanticR
                 start=int(span["start"]),
                 end=int(span["end"]),
                 source=str(span.get("source", "rule")),
+                value=str(span.get("value", "")),
             )
             for span in payload.get("unexplained_spans", ())
         ),
@@ -3868,6 +3941,8 @@ def confirm_component_structure(
                 std_entries, scope_obj,
                 structure_plan_selections=confirmed_plans, structure_agent_plans=trial,
             )
+            if any(item.voucher_key == voucher_key for item in trial_build.structure_requests):
+                raise ValueError("Agent 内部划转或业务组成方案未使本凭证结构闭合：" + voucher_key)
             validated_plan = next((pl for pl in trial_build.structure_plans if pl.voucher_key == voucher_key), None)
             full_net = _voucher_full_cash_net_cent(std_entries, scope_obj, voucher_key)
             group_sums = [sum(s.amount_cent for s in g.cash_shares) for g in validated_plan.business_groups] if validated_plan is not None else []
@@ -4313,7 +4388,7 @@ def run_classification(run_dir: Path) -> ClassificationStageResult:
         }
         all_tasks = tuple(
             task
-            for task in (build_summary_agent_task(result) for result in semantic_results)
+            for task in (build_summary_agent_task(result, summary_rules) for result in semantic_results)
             if task is not None
         )
         tasks = tuple(task for task in all_tasks if str(task["summary"]) not in done_summaries)
@@ -6157,6 +6232,7 @@ def finalize_run(run_dir: Path, *, diagnostic_only: bool = False) -> FinalizeRes
         return "|".join(
             name
             for name, active in (
+                ("科目上下级业务性质矛盾", bool(decision.account_contradictions)),
                 ("公司规则冲突", decision.company_rule_conflict),
                 ("增值税基础业务缺失", decision.vat_base_missing),
                 ("净额资料缺失", decision.net_item_facts_missing),
@@ -6184,7 +6260,11 @@ def finalize_run(run_dir: Path, *, diagnostic_only: bool = False) -> FinalizeRes
             system_item_id=(
                 decision.system_item_id or decision.original_standard_item_id
             ),
-            review_status="统一动作表要求人工决定",
+            review_status=(
+                "上下级科目业务性质矛盾，待用户核实决定"
+                if decision.account_contradictions
+                else "统一动作表要求人工决定"
+            ),
             counterpart_group=_review_text_pattern(
                 "、".join(component_by_id[decision.component_id].counterpart_accounts)
             ),

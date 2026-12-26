@@ -5,10 +5,12 @@ import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 from cashflow_direct.evidence import split_account_levels
 from cashflow_direct.models import NormalizedEntry
 from cashflow_direct.money import stable_id
+from cashflow_direct.rule_registry import dictionary_matching_enabled, load_rule_registry
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +66,80 @@ class StructureSearchResult:
     search_complete: bool
     reason: str
     suggested_agent_plan: Mapping[str, object] | None = None
+
+
+_NON_MATCHING_PATTERN = r"(?!)"
+
+
+_STRUCTURE_REGISTRY = load_rule_registry(Path(__file__).resolve().parents[2])
+_SUMMARY_WORD_SRC = _STRUCTURE_REGISTRY.summary_semantics.get("summary_structure_terms", {})
+_ACCOUNT_WORD_SRC = _STRUCTURE_REGISTRY.account_semantics.get("account_structure_terms", {})
+_SUMMARY_WORD_KEYS = (
+    "internal_transfer_summary_terms",
+    "noncash_summary_terms",
+    "accrual_terms",
+    "payroll_terms",
+    "period_change_terms",
+    "individual_tax_terms",
+    "individual_tax_object_terms",
+)
+_ACCOUNT_WORD_KEYS = (
+    "principal_account_terms",
+    "interest_account_terms",
+    "vat_account_terms",
+    "restricted_terms",
+    "individual_tax_terms",
+    "individual_tax_object_terms",
+)
+
+
+def _build_word_layers(enabled: bool) -> dict[str, dict[str, object]]:
+    summary_words: dict[str, object] = {
+        key: list(_SUMMARY_WORD_SRC.get(key, ())) if enabled else []
+        for key in _SUMMARY_WORD_KEYS
+    }
+    for pattern_key in ("on_behalf_pattern", "deduction_object_pattern"):
+        pattern = str(_SUMMARY_WORD_SRC.get(pattern_key, "") or "")
+        summary_words[pattern_key] = (
+            (pattern or _NON_MATCHING_PATTERN) if enabled else _NON_MATCHING_PATTERN
+        )
+    account_words = {
+        key: list(_ACCOUNT_WORD_SRC.get(key, ()))
+        for key in _ACCOUNT_WORD_KEYS
+    }
+    return {"summary": summary_words, "account": account_words}
+
+
+_WORD_LAYERS_BY_MODE = {True: _build_word_layers(True), False: _build_word_layers(False)}
+_RESOLVED_POLICY_CACHE: dict[tuple[int, bool], tuple[Mapping[str, object], dict[str, object]]] = {}
+
+
+def structure_word_layers() -> dict[str, dict[str, object]]:
+    """摘要推断词随匹配开关启停，科目推断词始终保留；词表仅模块加载读一次。"""
+    return _WORD_LAYERS_BY_MODE[dictionary_matching_enabled()]
+
+
+def resolved_structure_policy(policy: Mapping[str, object]) -> dict[str, object]:
+    """补齐从两份词表迁出的推断词键；正式 relations 规则与调用方显式覆盖不变。"""
+    enabled = dictionary_matching_enabled()
+    cache_key = (id(policy), enabled)
+    cached = _RESOLVED_POLICY_CACHE.get(cache_key)
+    if cached is not None and cached[0] is policy:
+        return cached[1]
+    layers = _WORD_LAYERS_BY_MODE[enabled]
+    resolved = dict(policy)
+    for key, value in layers["summary"].items():
+        if key not in resolved:
+            resolved[key] = value
+    for policy_key, word_key in (
+        ("principal_accounts", "principal_account_terms"),
+        ("interest_accounts", "interest_account_terms"),
+        ("vat_accounts", "vat_account_terms"),
+    ):
+        if policy_key not in resolved:
+            resolved[policy_key] = layers["account"][word_key]
+    _RESOLVED_POLICY_CACHE[cache_key] = (policy, resolved)
+    return resolved
 
 
 def _balance(row: NormalizedEntry) -> int:
@@ -306,13 +382,15 @@ def plan_from_agent_proposal(entries: Sequence[NormalizedEntry], cash_entry_ids:
 
 def _business_groups(rows, cash, policy, *, use_summary: bool = True):
     """只表达可证明的现金份额；多来源、多性质不得任意顺序分摊。"""
+    from cashflow_direct.vat_companion import is_vat_account_path
     amount = sum(_balance(r) for r in cash)
     if not rows or not amount or sum(_balance(r) for r in rows) != -amount:
         return ()
     if any(_balance(r) * amount <= 0 for r in cash):
         return ()
     payroll = [r for r in rows if _has(r.account_name, policy["payroll_accounts"])]
-    if payroll and ((use_summary and all(_has(r.summary, policy["payroll_terms"]) for r in payroll))
+    payroll_summary = all(_has(r.summary, policy["payroll_terms"]) for r in payroll)
+    if payroll and ((use_summary and payroll_summary)
                     or _reciprocal_coverage(payroll, cash)):
         main = payroll
         offsets = [r for r in rows if r not in main]
@@ -337,7 +415,7 @@ def _business_groups(rows, cash, policy, *, use_summary: bool = True):
     elif all(_balance(r) * amount < 0 for r in rows):
         same_business = use_summary and len({(r.summary, r.account_name) for r in rows}) == 1
         vat_companion = (use_summary and len({r.summary for r in rows}) == 1
-                         and any(_has(r.account_name, policy["vat_accounts"]) for r in rows))
+                         and any(is_vat_account_path(r.account_name) for r in rows))
         debt_interest = (any(_has(r.account_name, policy["principal_accounts"]) for r in rows)
                          and any(_has(r.account_name, policy["interest_accounts"]) for r in rows))
         if ((len(cash) == 1 or len({r.summary for r in (*rows, *cash)}) == 1)
@@ -612,8 +690,8 @@ def _resolve_voucher_structure_base(entries: Sequence[NormalizedEntry], cash_ent
     noncash = [row for row in noncash if row.entry_id not in explicit_ids]
     accrual_groups = defaultdict(list)
     for row in noncash:
-        if (use_summary and _has(row.summary, policy["accrual_terms"])
-                and row.summary not in {r.summary for r in cash}):
+        if (use_summary and row.summary not in {r.summary for r in cash}
+                and _has(row.summary, policy["accrual_terms"])):
             accrual_groups[row.summary].append(row)
     cash_summaries = {row.summary for row in cash}
     cash_business_accounts = {row.account_name for row in noncash if row.summary in cash_summaries}
@@ -737,6 +815,7 @@ def _resolve_voucher_structure_base(entries: Sequence[NormalizedEntry], cash_ent
 
 def resolve_voucher_structure(entries: Sequence[NormalizedEntry], cash_entry_ids: Sequence[str],
                               policy: Mapping[str, object], *, use_summary: bool = True) -> StructureSearchResult:
+    policy = resolved_structure_policy(policy)
     result = _resolve_voucher_structure_base(entries, cash_entry_ids, policy, use_summary=use_summary)
     if not result.plan.unresolved_entry_ids and not result.plan.pending_cash_shares:
         return result

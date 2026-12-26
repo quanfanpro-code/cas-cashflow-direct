@@ -1,13 +1,40 @@
 ﻿from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from pathlib import Path
 
 from cashflow_direct.components import ComponentSourceAllocation
 from cashflow_direct.models import CashflowComponent, ClassificationDecision
+from cashflow_direct.rule_registry import load_rule_registry
 
 
-_VAT_TERMS = ("进项税", "销项税")
+_ACCOUNT_WORDS = load_rule_registry(Path(__file__).resolve().parents[2]).account_semantics.get(
+    "account_structure_terms", {}
+)
+_VAT_TERMS = tuple(_ACCOUNT_WORDS.get("vat_account_terms", ()))
+_RATE_TEXT_RE = re.compile(r"\d+(?:\.\d+)?\s*[%％]")
+_PAREN_RE = re.compile(r"[（(]([^）)]+)[）)]")
+
+
+def _tax_label(text: str) -> str:
+    without_rate = _RATE_TEXT_RE.sub("", text)
+    return re.sub(r"[\s（）()]+", "", without_rate)
+
+
+def is_vat_account_path(account_path: str) -> bool:
+    """按完整税款账户节点或括号内正式税目识别；费用/培训等含词后缀不算税款。"""
+    raw = str(account_path or "")
+    if not raw.strip() or not _VAT_TERMS:
+        return False
+    formal = {name for term in _VAT_TERMS for name in (term, f"{term}额")}
+    segments = [seg for seg in re.split(r"[_/\\>|：:\-—－]+", raw) if seg.strip()]
+    inners = [match.group(1) for match in _PAREN_RE.finditer(raw)]
+    for segment in (*segments, *inners):
+        if _tax_label(segment) in formal:
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,11 +47,7 @@ class VatCompanionRelation:
 
 
 def _is_vat_component(component: CashflowComponent) -> bool:
-    return any(
-        term in account
-        for account in component.counterpart_accounts
-        for term in _VAT_TERMS
-    )
+    return any(is_vat_account_path(account) for account in component.counterpart_accounts)
 
 
 def build_vat_companion_relations(

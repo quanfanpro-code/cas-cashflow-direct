@@ -36,6 +36,7 @@ def apply_blank_original_fallback(
     )
     if (
         "structure_pending" in component.anomalies
+        or bool(decision.account_contradictions)
         or decision.candidate_status == "structure_pending"
         or decision.decision_action == "confirm_cash_scope"
         or decision.resolved

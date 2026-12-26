@@ -122,6 +122,7 @@ class ClassificationDecision:
     vat_base_component_id: str = ""
     vat_relation_status: str = ""
     decision_rule_id: str = ""
+    account_contradictions: tuple[str, ...] = ()
 
     @property
     def item_code(self) -> str:

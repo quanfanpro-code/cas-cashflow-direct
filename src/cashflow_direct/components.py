@@ -9,6 +9,7 @@ from dataclasses import dataclass, replace
 from cashflow_direct.models import CashflowComponent, NormalizedEntry, SourceLocator
 from cashflow_direct.component_structure import (
     VoucherStructurePlan, plan_from_agent_proposal, resolve_voucher_structure,
+    resolved_structure_policy, structure_word_layers,
 )
 from cashflow_direct.money import stable_id
 from cashflow_direct.account_mapping import extract_original_level1
@@ -20,14 +21,22 @@ _CASH_SCOPE_POLICY = _SPECIAL_POLICY["cash_scope"]
 _COMPONENT_POLICY = _SPECIAL_POLICY["component_structure"]
 CASH_TERMS = tuple(_CASH_SCOPE_POLICY["cash_terms"])
 CASH_EQUIVALENT_TERMS = tuple(_CASH_SCOPE_POLICY["cash_equivalent_terms"])
-RESTRICTED_TERMS = tuple(_CASH_SCOPE_POLICY["restricted_terms"])
-PERIOD_CHANGE_TERMS = tuple(_CASH_SCOPE_POLICY["period_change_terms"])
+NONCASH_SUMMARY_TERMS = tuple(default_rule_registry().summary_semantics.get("summary_structure_terms", {}).get("noncash_summary_terms", ()))
+_NEGATION_EXPRESSIONS = tuple(
+    str(value)
+    for value in default_rule_registry().summary_semantics.get("negation_matching", {}).get("expressions", ())
+    if value
+)
 INFLOW_ITEM_TERMS = tuple(_COMPONENT_POLICY["inflow_item_terms"])
 OUTFLOW_ITEM_TERMS = tuple(_COMPONENT_POLICY["outflow_item_terms"])
-# 非现金事项判定词条（保守：拿不准的不标 non_cash，宁可进 AI 复核）
-NONCASH_SUMMARY_TERMS = tuple(_COMPONENT_POLICY["noncash_summary_terms"])
-PRINCIPAL_ACCOUNT_TERMS = tuple(_COMPONENT_POLICY["principal_account_terms"])
-INTEREST_ACCOUNT_TERMS = tuple(_COMPONENT_POLICY["interest_account_terms"])
+def structure_term_policy() -> dict[str, dict[str, object]]:
+    return structure_word_layers()
+
+
+def _relation_policy() -> dict[str, object]:
+    return resolved_structure_policy(_COMPONENT_POLICY["relations"])
+
+
 SINGLE_CASH_SAME_SUMMARY_EXACT_MATCH = bool(
     _COMPONENT_POLICY["single_cash_same_summary_exact_match"]
 )
@@ -256,6 +265,10 @@ def discover_cash_scope(entries: Sequence[NormalizedEntry]) -> CashScopeProposal
                     entry.debit_cent,
                 )
             )
+    layers = structure_word_layers()
+    restricted_hints = tuple(layers["account"]["restricted_terms"])
+    period_terms = tuple(layers["summary"]["period_change_terms"])
+    neg_exprs = _negation_expressions()
     candidates: list[CashScopeCandidate] = []
     for key, items in sorted(grouped.items()):
         names = tuple(sorted({name for _, name, _, _ in items}))
@@ -268,15 +281,17 @@ def discover_cash_scope(entries: Sequence[NormalizedEntry]) -> CashScopeProposal
         debit = sum(item_debit for _, _, item_debit, _ in items)
         credit = sum(item_credit for _, _, _, item_credit in items)
         restrictions = tuple(
-            term for term in RESTRICTED_TERMS
-            if any(term in name for name in (*names, *standard_names))
+            term for term in restricted_hints
+            if any(_unnegated_term_present(name, term, neg_exprs) for name in (*names, *standard_names))
         )
+        product_names = standard_names or names
         cash_equivalent_terms = tuple(
-            term for term in CASH_EQUIVALENT_TERMS if any(term in name for name in names)
+            term for term in CASH_EQUIVALENT_TERMS
+            if any(_node_product_match(name, term, neg_exprs) for name in product_names)
         )
         period_change_terms = tuple(
             term
-            for term in PERIOD_CHANGE_TERMS
+            for term in period_terms
             if any(term in entry.summary for entry, _, _, _ in items)
         )
         suggestion = (
@@ -315,14 +330,13 @@ def confirm_cash_scope(
     candidate_by_key = {candidate.account_key: candidate for candidate in proposal.candidates}
     normalized: dict[str, str] = {}
     normalized_details: list[str] = []
+    neg_exprs = _negation_expressions()
     for key, raw in decisions.items():
         candidate = candidate_by_key[key]
         detail = raw if isinstance(raw, Mapping) else {}
         status = str(detail.get("status", "")) if detail else str(raw)
         if status not in {"include", "exclude"}:
             raise ValueError("等待现金范围确认：每个候选均需选择 include 或 exclude")
-        if candidate.period_change_terms and status == "include":
-            raise ValueError("现金范围在期间内发生变化，请按期间拆分账户或明细后重新确认")
         deposit_policy = _CASH_SCOPE_POLICY["withdrawable_deposit"]
         if (status == "include"
                 and detail.get(deposit_policy["basis_field"]) == deposit_policy["basis_value"]):
@@ -330,10 +344,15 @@ def confirm_cash_scope(
             if (not standard_names
                     or not all(extract_original_level1(name) in deposit_policy["require_level1"]
                                for name in standard_names)
-                    or candidate.restricted_terms
-                    or any(term in name
-                           for term in deposit_policy["forbidden_account_terms"]
-                           for name in (*candidate.account_names, *standard_names))):
+                    or any(
+                        _is_restricted_deposit_node(name, neg_exprs)
+                        for name in (*candidate.account_names, *standard_names)
+                    )
+                    or any(
+                        _node_product_match(name, term, neg_exprs)
+                        for term in deposit_policy["forbidden_account_terms"]
+                        for name in (*candidate.account_names, *standard_names)
+                    )):
                 raise ValueError("随时支取存款分支仅适用于无受限标志的银行存款，理财、债券和基金等投资不可使用")
             criteria = tuple(deposit_policy["required_facts"])
             if not all(detail.get(name) is True for name in criteria):
@@ -470,14 +489,111 @@ def _component(
     )
 
 
+def _negation_expressions() -> tuple[str, ...]:
+    return _NEGATION_EXPRESSIONS
+
+
+def _unnegated_term_present(
+    text: str, term: str, negation_expressions: Sequence[str]
+) -> bool:
+    if not text or not term:
+        return False
+    start = text.find(term)
+    while start != -1:
+        before = text[:start]
+        if not any(expr and before.endswith(expr) for expr in negation_expressions):
+            return True
+        start = text.find(term, start + 1)
+    return False
+
+
+def _account_nodes(account_name: str) -> tuple[str, ...]:
+    nodes = []
+    for part in re.split(r"[_/\>|：:\-—－]+", str(account_name or "")):
+        node = re.sub(r"^\s*\d+\s*", "", part).replace(" ", "").strip()
+        if node:
+            nodes.append(node)
+    return tuple(nodes)
+
+
+_PRODUCT_NODE_PATTERNS: dict[str, re.Pattern[str]] = {}
+
+
+def _node_product_match(account_name: str, term: str, negation_expressions: Sequence[str]) -> bool:
+    suffixes = _CASH_SCOPE_POLICY["non_product_node_suffixes"]
+    pattern = _PRODUCT_NODE_PATTERNS.get(term)
+    if pattern is None:
+        core = re.escape(term) if term.endswith("产品") else re.escape(term) + r"(?:产品)?"
+        tail = r"(?:[0-9A-Za-z]+(?:号|期|款)?|[0-9一二三四五六七八九十半]+(?:个?月|天|年)|债券|存款)?"
+        pattern = _PRODUCT_NODE_PATTERNS[term] = re.compile(rf".*?{core}{tail}")
+    return any(
+        not any(node.endswith(suffix) for suffix in suffixes)
+        and pattern.fullmatch(node) is not None
+        and _unnegated_term_present(node, term, negation_expressions)
+        for node in _account_nodes(account_name)
+    )
+
+
+def _is_restricted_deposit_node(account_name: str, negation_expressions: Sequence[str]) -> bool:
+    terms = _CASH_SCOPE_POLICY["restricted_deposit_terms"]
+    return any(
+        (node.endswith("存款") or node in terms)
+        and any(_unnegated_term_present(node, term, negation_expressions) for term in terms)
+        for node in _account_nodes(account_name)
+    )
+
+
+def _negated_in_clause(text: str, term_start: int, negation_expressions: Sequence[str]) -> bool:
+    clause_start = max(
+        (text.rfind(token, 0, term_start) for token in ("，", ",", "。", "；", ";")),
+        default=-1,
+    ) + 1
+    window = text[clause_start:term_start]
+    for expr in negation_expressions:
+        pos = window.rfind(expr)
+        if pos != -1 and len(window) - (pos + len(expr)) <= 3:
+            return True
+    return False
+
+
+def _has_principal_and_interest(rows: Sequence[NormalizedEntry]) -> bool:
+    account_words = structure_term_policy()["account"]
+    p_terms = tuple(account_words["principal_account_terms"])
+    i_terms = tuple(account_words["interest_account_terms"])
+    if not p_terms or not i_terms:
+        return False
+    neg_exprs = _negation_expressions()
+    interest_ids = {
+        row.entry_id for row in rows
+        if any(_unnegated_term_present(row.account_name, term, neg_exprs) for term in i_terms)
+    }
+    principal_ids = set()
+    for row in rows:
+        if row.entry_id in interest_ids:
+            continue
+        for term in p_terms:
+            pos = row.account_name.find(term)
+            while pos != -1:
+                after = row.account_name[pos + len(term) :]
+                if not any(after.startswith(it) for it in i_terms) and _unnegated_term_present(
+                    row.account_name, term, neg_exprs
+                ):
+                    principal_ids.add(row.entry_id)
+                pos = row.account_name.find(term, pos + 1)
+    return bool(principal_ids and interest_ids)
+
+
 def _voucher_non_cash_marks(entries: Sequence[NormalizedEntry], has_cash_leg: bool = False) -> tuple[str, ...]:
-    """按凭证判定是否非现金事项，返回新增 anomaly 标记（保守：拿不准不标）。"""
-    marks: list[str] = []
-    if entries and all(
-        any(term in entry.summary for term in NONCASH_SUMMARY_TERMS) for entry in entries
+    """非现金标记保守：有现金腿才打 accrual_with_cash_leg，单凭摘要字样不标 non_cash。"""
+    terms = tuple(structure_term_policy()["summary"]["noncash_summary_terms"])
+    if (
+        has_cash_leg
+        and terms
+        and entries
+        and all(any(term in entry.summary for term in terms) for entry in entries)
     ):
-        marks.append("non_cash" if not has_cash_leg else "accrual_with_cash_leg")
-    return tuple(marks)
+        return ("accrual_with_cash_leg",)
+    return ()
 
 
 def _connected_summary(entries: Sequence[NormalizedEntry]) -> tuple[str, tuple[str, ...]]:
@@ -832,16 +948,7 @@ def _voucher_components(
             )
         return components, excluded
 
-    has_principal_and_interest = (
-        any(
-            any(term in entry.account_name for term in PRINCIPAL_ACCOUNT_TERMS)
-            for entry in noncash
-        )
-        and any(
-            any(term in entry.account_name for term in INTEREST_ACCOUNT_TERMS)
-            for entry in noncash
-        )
-    )
+    has_principal_and_interest = _has_principal_and_interest(noncash)
     if (
         use_summary
         and SINGLE_CASH_SAME_SUMMARY_EXACT_MATCH
@@ -1169,6 +1276,55 @@ def _check_counterpart_level1(
     return tuple(checks)
 
 
+def _agent_internal_transfer_rows(
+    voucher_entries: Sequence[NormalizedEntry],
+    cash_entries: Sequence[NormalizedEntry],
+    raw_ids: object,
+    relation_policy: Mapping[str, object],
+) -> tuple[NormalizedEntry, ...]:
+    """只核验并回填模型指明的原内部划转现金行；不凭零和自行挑行，也不覆盖已有候选。"""
+    if (
+        not isinstance(raw_ids, (list, tuple))
+        or not raw_ids
+        or any(not isinstance(value, str) for value in raw_ids)
+        or len(set(raw_ids)) != len(raw_ids)
+    ):
+        raise ValueError("Agent 指定内部划转现金行必须是非空且不重复的原始行编号数组")
+    ids = tuple(raw_ids)
+    voucher_ids = {row.entry_id for row in voucher_entries}
+    cash_by_id = {row.entry_id: row for row in cash_entries}
+    if any(value not in voucher_ids or value not in cash_by_id for value in ids):
+        raise ValueError("Agent 指定内部划转现金行不属于本凭证剩余现金范围或已被处理")
+    rows = [cash_by_id[value] for value in ids]
+    by_summary: dict[str, list[NormalizedEntry]] = defaultdict(list)
+    for row in rows:
+        by_summary[row.summary].append(row)
+    for summary, group in by_summary.items():
+        if not summary or len(group) < 2:
+            raise ValueError("Agent 指定内部划转必须按非空完整摘要整组且至少两行")
+        if {row.entry_id for row in group} != {
+            row.entry_id for row in cash_entries if row.summary == summary
+        }:
+            raise ValueError("Agent 指定内部划转未覆盖同一完整摘要的全部现金行")
+        amounts = [entry_cash_delta_cent(row) for row in group]
+        if (
+            sum(amounts) != 0
+            or not any(value > 0 for value in amounts)
+            or not any(value < 0 for value in amounts)
+        ):
+            raise ValueError("Agent 指定内部划转现金行金额不是正负净零")
+        if any(row.summary == summary for row in voucher_entries if row not in cash_entries):
+            raise ValueError("Agent 指定内部划转摘要下仍混有非现金分录，不能直接排除")
+    pre_search = resolve_voucher_structure(
+        voucher_entries, tuple(row.entry_id for row in cash_entries), relation_policy
+    )
+    if pre_search.candidates or not (
+        pre_search.plan.unresolved_entry_ids or pre_search.plan.pending_cash_shares
+    ):
+        raise ValueError("凭证已有确定结果或完整结构候选，不能用指定内部划转绕过")
+    return tuple(rows)
+
+
 def build_cashflow_components(
     entries: Sequence[NormalizedEntry],
     scope: CashScope,
@@ -1193,6 +1349,9 @@ def build_cashflow_components(
     structure_agent_plans = structure_agent_plans or {}
     used_agent_plans: set[str] = set()
     selected_voucher_keys: set[str] = set()
+    relation_policy = _relation_policy()
+    transfer_terms = tuple(relation_policy["internal_transfer_summary_terms"])
+    neg_exprs = _negation_expressions()
     for voucher_key, voucher_entries in grouped.items():
         single_sided = all(
             entry.source.file_id in single_sided_file_ids for entry in voucher_entries
@@ -1251,13 +1410,16 @@ def build_cashflow_components(
                     voucher_entries = [entry for entry in voucher_entries if entry.entry_id not in internal_ids]
             # 同凭证混有收付业务时，单独识别只有现金行、整组净额为零的转款。
             # 即使原账把两个银行账户记在同一科目路径下，也保留每条现金来源。
-            transfer_terms = _COMPONENT_POLICY["relations"]["internal_transfer_summary_terms"]
             cash_by_summary = defaultdict(list)
             for entry in cash_entries:
                 cash_by_summary[entry.summary].append(entry)
             standalone_transfer_ids = set()
             for summary, group in cash_by_summary.items():
-                if (summary and len(group) >= 2 and any(term in summary for term in transfer_terms)
+                if (summary and len(group) >= 2 and any(
+                            _unnegated_term_present(summary, term, neg_exprs)
+                            and not _negated_in_clause(summary, summary.find(term), neg_exprs)
+                            for term in transfer_terms
+                        )
                         and sum(entry_cash_delta_cent(entry) for entry in group) == 0
                         and any(entry_cash_delta_cent(entry) > 0 for entry in group)
                         and any(entry_cash_delta_cent(entry) < 0 for entry in group)
@@ -1275,6 +1437,44 @@ def build_cashflow_components(
                                    if entry.entry_id not in standalone_transfer_ids]
             if not cash_entries:
                 continue
+            agent_plan = structure_agent_plans.get(voucher_key)
+            agent_business_plan = None
+            agent_it_applied = False
+            if agent_plan is not None:
+                if not isinstance(agent_plan, Mapping) or set(agent_plan).difference(
+                    {"business_groups", "noncash_groups", "internal_transfer_entry_ids"}
+                ):
+                    raise ValueError("Agent 业务组成字段含未知内容：" + voucher_key)
+                has_groups = "business_groups" in agent_plan or "noncash_groups" in agent_plan
+                if has_groups:
+                    if not {"business_groups", "noncash_groups"}.issubset(agent_plan):
+                        raise ValueError("Agent 业务组成字段不完整：" + voucher_key)
+                    if agent_plan["business_groups"] or agent_plan["noncash_groups"]:
+                        agent_business_plan = {
+                            "business_groups": agent_plan["business_groups"],
+                            "noncash_groups": agent_plan["noncash_groups"],
+                        }
+                if not has_groups and "internal_transfer_entry_ids" not in agent_plan:
+                    raise ValueError("Agent 业务组成方案不能为空：" + voucher_key)
+            agent_it_request_start = len(structure_requests)
+            agent_it_component_start = len(components)
+            if agent_plan is not None and "internal_transfer_entry_ids" in agent_plan:
+                if voucher_key in structure_selections or voucher_key in (structure_plan_selections or {}):
+                    raise ValueError("同一凭证不能同时选择系统方案和 Agent 内部划转：" + voucher_key)
+                transfer_rows = _agent_internal_transfer_rows(
+                    voucher_entries, cash_entries,
+                    agent_plan["internal_transfer_entry_ids"], relation_policy,
+                )
+                transfer_ids = {row.entry_id for row in transfer_rows}
+                excluded.extend(
+                    InternalTransferLeg(voucher_key, row.entry_id, abs(entry_cash_delta_cent(row)))
+                    for row in transfer_rows
+                )
+                cash_entries = [entry for entry in cash_entries if entry.entry_id not in transfer_ids]
+                voucher_entries = [entry for entry in voucher_entries if entry.entry_id not in transfer_ids]
+                agent_it_applied = True
+                if not cash_entries or len(voucher_entries) == len(cash_entries):
+                    raise ValueError("Agent 内部划转回填只支持保留业务和现金的混合凭证剩余，不能排光全部现金行：" + voucher_key)
             noncash = [entry for entry in voucher_entries if entry not in cash_entries]
             relation_structure = (
                 noncash and not single_sided
@@ -1286,23 +1486,23 @@ def build_cashflow_components(
             if relation_structure:
                 search = resolve_voucher_structure(
                     voucher_entries, tuple(row.entry_id for row in cash_entries),
-                    _COMPONENT_POLICY["relations"],
+                    relation_policy,
                 )
                 plan = search.plan
                 selected_plan = (structure_plan_selections or {}).get(voucher_key)
                 agent_plan = structure_agent_plans.get(voucher_key)
                 if selected_plan and agent_plan:
                     raise ValueError("同一凭证不能同时选择系统方案和 Agent 方案：" + voucher_key)
-                if agent_plan and search.candidates:
+                if agent_business_plan and search.candidates:
                     raise ValueError("已有完整候选时不能改用 Agent 自拟方案：" + voucher_key)
                 if selected_plan:
                     selected = next((p for p in search.candidates if p.plan_id == selected_plan), None)
                     if selected is None or not search.search_complete:
                         raise ValueError("业务组成方案已过期或不属于完整合法候选：" + voucher_key)
                     plan = selected
-                if agent_plan:
+                if agent_business_plan:
                     plan = plan_from_agent_proposal(
-                        voucher_entries, tuple(row.entry_id for row in cash_entries), agent_plan,
+                        voucher_entries, tuple(row.entry_id for row in cash_entries), agent_business_plan,
                     )
                     used_agent_plans.add(voucher_key)
                 structure_plans.append(plan)
@@ -1311,7 +1511,7 @@ def build_cashflow_components(
                 if plan.business_groups:
                     non_summary_search = resolve_voucher_structure(
                         voucher_entries, tuple(row.entry_id for row in cash_entries),
-                        _COMPONENT_POLICY["relations"], use_summary=False,
+                        relation_policy, use_summary=False,
                     )
                     if non_summary_search.search_complete and not non_summary_search.plan.pending_cash_shares:
                         non_summary_group_signatures = [
@@ -1366,6 +1566,10 @@ def build_cashflow_components(
                         max((abs(s.amount_cent) for s in plan.pending_cash_shares), default=0),
                         search.suggested_agent_plan,
                     ))
+                if agent_it_applied and agent_business_plan is None:
+                    if plan.unresolved_entry_ids or plan.pending_cash_shares or len(structure_requests) != agent_it_request_start:
+                        raise ValueError("Agent 内部划转后剩余分录未自动闭合，不接受仅内部划转回填：" + voucher_key)
+                    used_agent_plans.add(voucher_key)
                 continue
             built, internal = _voucher_components(
                 voucher_key,
@@ -1436,6 +1640,21 @@ def build_cashflow_components(
                 annotated = refreshed_annotated
             components.extend(annotated)
             excluded.extend(internal)
+            if agent_business_plan is not None:
+                raise ValueError("Agent 附加业务分组未进入结构方案校验，不能作为未消费分组通过：" + voucher_key)
+            if agent_it_applied:
+                uncertain = {
+                    "structure_pending", "summary_allocation_ambiguous",
+                    "cash_allocation_mismatch", "unallocated_cash", "voucher_unbalanced",
+                }
+                new_components = components[agent_it_component_start:]
+                if (
+                    len(structure_requests) != agent_it_request_start
+                    or not new_components
+                    or any(uncertain.intersection(item.anomalies) for item in new_components)
+                ):
+                    raise ValueError("Agent 内部划转后剩余分录未自动闭合，不接受仅内部划转回填：" + voucher_key)
+                used_agent_plans.add(voucher_key)
             continue
         if any(entry.retained_side == "cash" for entry in voucher_entries):
             continue

@@ -1606,9 +1606,10 @@ class PipelineTests(unittest.TestCase):
             self.assertEqual("最终可使用", final.overall_status)
             state = json.loads(state_path.read_text(encoding="utf-8-sig"))
             self.assertEqual("CFO-01", state["decisions"][0]["system_item_id"])
-            self.assertEqual(20, state["decisions"][0]["evidence_score"])
-            self.assertEqual(10, state["decisions"][0]["summary_quality"])
-            self.assertEqual(10, state["decisions"][0]["account_path_quality"])
+            # 词典无候选不再把真实原文证据限为10分；建议外同向有证项目亦可复核（上方反向 CFO-04 仍被拒）。
+            self.assertEqual(90, state["decisions"][0]["evidence_score"])
+            self.assertEqual(45, state["decisions"][0]["summary_quality"])
+            self.assertEqual(45, state["decisions"][0]["account_path_quality"])
             self.assertEqual(
                 state["decisions"][0]["summary_quality"]
                 + state["decisions"][0]["account_path_quality"],

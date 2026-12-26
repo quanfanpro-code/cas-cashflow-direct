@@ -111,10 +111,19 @@ def _is_trace_target(
     result = summary_semantics.get(component.summary)
     if result is None or getattr(result, "status", "") not in {"rule_complete", "agent_complete"}:
         return False
-    object_texts = {
-        span.text for span in getattr(result, "spans", ()) if span.slot == "business_object"
+    object_values = {
+        (
+            getattr(span, "value", "")
+            or (
+                "generic_settlement"
+                if span.text == _GENERIC_SETTLEMENT_TEXT
+                else span.text
+            )
+        )
+        for span in getattr(result, "spans", ())
+        if span.slot == "business_object"
     }
-    if object_texts != {_GENERIC_SETTLEMENT_TEXT}:
+    if object_values != {"generic_settlement"}:
         # 摘要含具体业务实质的往来表述按原有具体语义处理，不扩大追查范围。
         return False
     reached = abs(component.cash_delta_cent) >= performance_cent
@@ -158,17 +167,15 @@ def _empty_record(component, trigger: str, reference: str) -> dict[str, object]:
     }
 
 
-def _history_business_nature(
+def _debit_nature_accounts(
     history: NormalizedEntry,
     entries_by_voucher: Mapping[str, Sequence[NormalizedEntry]],
     payment_counterparts: frozenset[str],
-    dictionary: AccountDictionary,
-) -> tuple[str, int, RuleScore | None]:
-    """用现有科目语义词典读历史凭证借方业务，必须唯一才能作为明确关联。"""
+) -> tuple[str, ...]:
     voucher_entries = entries_by_voucher.get(history.voucher_key, ())
     # 只有一笔贷方欠款，且整个历史凭证的借方用途明确，才把用途归给该欠款。
     if [row.entry_id for row in voucher_entries if row.credit_cent > 0] != [history.entry_id]:
-        return "", 0, None
+        return ()
     debit_rows = [row for row in voucher_entries if row.debit_cent > 0]
     if (
         sum(row.debit_cent for row in debit_rows) != history.credit_cent
@@ -178,14 +185,24 @@ def _history_business_nature(
             for row in debit_rows
         )
     ):
-        return "", 0, None
-    nature_accounts = tuple(
+        return ()
+    return tuple(
         dict.fromkeys(
             row.account_name.strip()
             for row in debit_rows
             if not (row.account_name.startswith("应交税费") and "进项税" in row.account_name)
         )
     )
+
+
+def _history_business_nature(
+    history: NormalizedEntry,
+    entries_by_voucher: Mapping[str, Sequence[NormalizedEntry]],
+    payment_counterparts: frozenset[str],
+    dictionary: AccountDictionary,
+) -> tuple[str, int, RuleScore | None]:
+    """用现有科目语义词典读历史凭证借方业务，必须唯一才能作为明确关联。"""
+    nature_accounts = _debit_nature_accounts(history, entries_by_voucher, payment_counterparts)
     if not nature_accounts:
         return "", 0, None
     synthetic = CashflowComponent(
@@ -230,6 +247,82 @@ def _remaining_balance(
     return history.credit_cent - reserved
 
 
+def _trace_entry_indexes(entries: Sequence[NormalizedEntry]):
+    entries_by_voucher: dict[str, list[NormalizedEntry]] = {}
+    credits_by_account: dict[tuple[str, str, str], list[NormalizedEntry]] = {}
+    debits_by_account: dict[tuple[str, str, str], list[NormalizedEntry]] = {}
+    locations_by_reference: dict[int, set[tuple[str, str, str]]] = {}
+    dates = {entry.entry_id: _date_key(entry.voucher_date) for entry in entries}
+    for entry in entries:
+        entries_by_voucher.setdefault(entry.voucher_key, []).append(entry)
+        if entry.credit_cent > 0 and entry.account_name.strip():
+            location = _account_location(entry)
+            credits_by_account.setdefault(location, []).append(entry)
+            number = _voucher_number(entry.voucher_no)
+            if number is not None:
+                locations_by_reference.setdefault(number, set()).add(location)
+        if entry.debit_cent > 0 and entry.account_name.strip():
+            debits_by_account.setdefault(_account_location(entry), []).append(entry)
+    return entries_by_voucher, credits_by_account, debits_by_account, locations_by_reference, dates
+
+
+def _locate_candidate_history(
+    component: CashflowComponent,
+    entries_by_voucher: Mapping[str, Sequence[NormalizedEntry]],
+    credits_by_account: Mapping[tuple[str, str, str], Sequence[NormalizedEntry]],
+    debits_by_account: Mapping[tuple[str, str, str], Sequence[NormalizedEntry]],
+    locations_by_reference: Mapping[int, set[tuple[str, str, str]]],
+    dates: Mapping[str, date | None],
+):
+    """沿用原方向、凭证引用、唯一性、先后顺序与余额守恒条件定位唯一历史欠款行。"""
+    reference = _referenced_voucher_no(component.summary)
+    payment_counterparts = frozenset(account.strip() for account in component.counterpart_accounts)
+    payment_rows = [
+        row for row in entries_by_voucher.get(component.voucher_key, ())
+        if row.debit_cent > 0 and row.account_name.strip() in payment_counterparts
+    ]
+    amount = abs(component.cash_delta_cent)
+    payment = payment_rows[0] if (
+        len(payment_counterparts) == 1
+        and len(payment_rows) == 1
+        and payment_rows[0].debit_cent == amount
+        and len(split_account_levels(payment_rows[0].account_name)) > 1
+    ) else None
+    location = _account_location(payment) if payment else None
+    payment_date = _date_key(component.voucher_date)
+    number = _voucher_number(reference)
+    candidates = [
+        entry for entry in credits_by_account.get(location, ())
+        if entry.voucher_key != component.voucher_key
+        and (number is None or _voucher_number(entry.voucher_no) == number)
+        and (payment_date is None or dates[entry.entry_id] is None or dates[entry.entry_id] <= payment_date)
+    ]
+    if payment is None:
+        reason = "付款凭证不能唯一定位到同一往来明细及其借方金额"
+    elif number is None:
+        reason = "摘要未引用唯一账内凭证号，同供应商、日期相近和等额只作线索，不用于归属"
+    elif not candidates:
+        other_locations = locations_by_reference.get(number, set())
+        reason = (
+            "引用凭证位于其他来源文件或工作表，来源范围不同，不能确认同一序时账内的关联"
+            if any(key[:2] != location[:2] and key[2] == location[2] for key in other_locations)
+            else "引用的凭证号在本次序时账中未构成同一往来科目的欠款记录"
+        )
+    elif len(candidates) > 1:
+        reason = "候选欠款不唯一，等额与日期相近不用于归属"
+    elif (
+        payment_date is None
+        or dates[candidates[0].entry_id] is None
+        or dates[candidates[0].entry_id] >= payment_date
+    ):
+        reason = "无法确认欠款在前、付款在后的先后顺序"
+    elif _remaining_balance(candidates[0], payment, debits_by_account.get(location, ()), dates) < amount:
+        reason = "历史欠款余额可能已被其他付款或调整占用，金额无法守恒，不能重复配对"
+    else:
+        return candidates[0], "", reference, tuple(candidates), payment_counterparts
+    return None, reason, reference, tuple(candidates), payment_counterparts
+
+
 def trace_payable_payments(
     components: Sequence[CashflowComponent],
     decisions: Sequence[ClassificationDecision],
@@ -249,136 +342,117 @@ def trace_payable_payments(
     ]
     if not targets:
         return PayableTraceOutcome((), (), ())
-    entries_by_voucher: dict[str, list[NormalizedEntry]] = {}
-    credits_by_account: dict[tuple[str, str, str], list[NormalizedEntry]] = {}
-    debits_by_account: dict[tuple[str, str, str], list[NormalizedEntry]] = {}
-    locations_by_reference: dict[int, set[tuple[str, str, str]]] = {}
-    dates = {entry.entry_id: _date_key(entry.voucher_date) for entry in entries}
-    for entry in entries:
-        entries_by_voucher.setdefault(entry.voucher_key, []).append(entry)
-        if entry.credit_cent > 0 and entry.account_name.strip():
-            location = _account_location(entry)
-            credits_by_account.setdefault(location, []).append(entry)
-            number = _voucher_number(entry.voucher_no)
-            if number is not None:
-                locations_by_reference.setdefault(number, set()).add(location)
-        if entry.debit_cent > 0 and entry.account_name.strip():
-            debits_by_account.setdefault(_account_location(entry), []).append(entry)
+    entries_by_voucher, credits_by_account, debits_by_account, locations_by_reference, dates = _trace_entry_indexes(entries)
     matches: list[PayableTraceMatch] = []
     clues: list[PayableTraceClue] = []
     records: list[dict[str, object]] = []
 
     for component, decision in targets:
         trigger = _trigger_reason(component, decision, performance_cent)
-        reference = _referenced_voucher_no(component.summary)
+        history, reason, reference, candidates, payment_counterparts = _locate_candidate_history(
+            component, entries_by_voucher, credits_by_account, debits_by_account, locations_by_reference, dates
+        )
         record = _empty_record(component, trigger, reference)
-        payment_counterparts = frozenset(account.strip() for account in component.counterpart_accounts)
-        payment_rows = [
-            row for row in entries_by_voucher.get(component.voucher_key, ())
-            if row.debit_cent > 0 and row.account_name.strip() in payment_counterparts
-        ]
-        amount = abs(component.cash_delta_cent)
-        payment = payment_rows[0] if (
-            len(payment_counterparts) == 1
-            and len(payment_rows) == 1
-            and payment_rows[0].debit_cent == amount
-            and len(split_account_levels(payment_rows[0].account_name)) > 1
-        ) else None
-        location = _account_location(payment) if payment else None
-        payment_date = _date_key(component.voucher_date)
-        number = _voucher_number(reference)
-        candidates = [
-            entry for entry in credits_by_account.get(location, ())
-            if entry.voucher_key != component.voucher_key
-            and (number is None or _voucher_number(entry.voucher_no) == number)
-            and (payment_date is None or dates[entry.entry_id] is None or dates[entry.entry_id] <= payment_date)
-        ]
-        if payment is None:
-            reason = "付款凭证不能唯一定位到同一往来明细及其借方金额"
-        elif number is None:
-            reason = "摘要未引用唯一账内凭证号，同供应商、日期相近和等额只作线索，不用于归属"
-        elif not candidates:
-            other_locations = locations_by_reference.get(number, set())
-            reason = (
-                "引用凭证位于其他来源文件或工作表，来源范围不同，不能确认同一序时账内的关联"
-                if any(key[:2] != location[:2] and key[2] == location[2] for key in other_locations)
-                else "引用的凭证号在本次序时账中未构成同一往来科目的欠款记录"
-            )
-        elif len(candidates) > 1:
-            reason = "候选欠款不唯一，等额与日期相近不用于归属"
-        elif (
-            payment_date is None
-            or dates[candidates[0].entry_id] is None
-            or dates[candidates[0].entry_id] >= payment_date
-        ):
-            reason = "无法确认欠款在前、付款在后的先后顺序"
-        elif _remaining_balance(candidates[0], payment, debits_by_account.get(location, ()), dates) < amount:
-            reason = "历史欠款余额可能已被其他付款或调整占用，金额无法守恒，不能重复配对"
-        else:
-            history = candidates[0]
-            item_id, quality, basis = _history_business_nature(
-                history, entries_by_voucher, payment_counterparts, dictionary
-            )
-            if item_id == "":
-                clue = PayableTraceClue(
-                    component.component_id,
-                    "历史凭证借方业务性质不明，不能据此确认用途",
-                    (history.entry_id,),
-                )
-                clues.append(clue)
-                record.update({"未定原因": clue.reason, "候选欠款行": clue.candidate_entry_ids})
-                records.append(record)
-                continue
-            rule_score = RuleScore(
-                rule_id=f"PAYABLE-TRACE-{component.component_id}",
-                item_id=item_id,
-                priority=_TRACE_PRIORITY,
-                source=SOURCE_ACCOUNT_PATH,
-                score=quality,
-                summary_part=0,
-                account_part=quality,
-                direction_compatible=True,
-                summary_hits=(),
-                account_hits=(
-                    f"历史凭证{history.voucher_no}（{history.voucher_date}）{history.account_name}",
-                ),
-                channels=(SOURCE_ACCOUNT_PATH,),
-                account_facts=(
-                    f"payable_trace:{history.voucher_no}|{history.voucher_date}|{history.credit_cent}",
-                    f"business:{item_id}",
-                    f"历史行:{history.entry_id}",
-                ),
-                business_object=basis.business_object if basis else "",
-                purpose=basis.purpose if basis else "",
-                candidate_item_ids=(item_id,),
-            )
-            matches.append(PayableTraceMatch(component.component_id, item_id, quality, rule_score))
-            record.update(
-                {
-                    "结论": "明确匹配",
-                    "历史凭证号": history.voucher_no,
-                    "历史凭证日期": history.voucher_date,
-                    "历史凭证摘要": history.summary,
-                    "历史科目": history.account_name,
-                    "历史贷方金额分": history.credit_cent,
-                    "历史行定位": history.entry_id,
-                    "历史来源文件": history.source.file_id,
-                    "历史来源工作表": history.source.sheet_name,
-                    "历史来源行": history.source.row_start,
-                    "历史业务项目": item_id,
-                    "历史业务名称": names.get(item_id, ""),
-                    "历史证据质量": quality,
-                }
-            )
+        if history is None:
+            clue = PayableTraceClue(component.component_id, reason, tuple(entry.entry_id for entry in candidates))
+            clues.append(clue)
+            record.update({"未定原因": clue.reason, "候选欠款行": clue.candidate_entry_ids})
             records.append(record)
             continue
-        clue = PayableTraceClue(component.component_id, reason, tuple(entry.entry_id for entry in candidates))
-        clues.append(clue)
+        item_id, quality, basis = _history_business_nature(
+            history, entries_by_voucher, payment_counterparts, dictionary
+        )
+        if item_id == "":
+            clue = PayableTraceClue(
+                component.component_id,
+                "历史凭证借方业务性质不明，不能据此确认用途",
+                (history.entry_id,),
+            )
+            clues.append(clue)
+            record.update({"未定原因": clue.reason, "候选欠款行": clue.candidate_entry_ids})
+            records.append(record)
+            continue
+        rule_score = RuleScore(
+            rule_id=f"PAYABLE-TRACE-{component.component_id}",
+            item_id=item_id,
+            priority=_TRACE_PRIORITY,
+            source=SOURCE_ACCOUNT_PATH,
+            score=quality,
+            summary_part=0,
+            account_part=quality,
+            direction_compatible=True,
+            summary_hits=(),
+            account_hits=(
+                f"历史凭证{history.voucher_no}（{history.voucher_date}）{history.account_name}",
+            ),
+            channels=(SOURCE_ACCOUNT_PATH,),
+            account_facts=(
+                f"payable_trace:{history.voucher_no}|{history.voucher_date}|{history.credit_cent}",
+                f"business:{item_id}",
+                f"历史行:{history.entry_id}",
+            ),
+            business_object=basis.business_object if basis else "",
+            purpose=basis.purpose if basis else "",
+            candidate_item_ids=(item_id,),
+        )
+        matches.append(PayableTraceMatch(component.component_id, item_id, quality, rule_score))
         record.update(
             {
-                "未定原因": reason,
-                "候选欠款行": clue.candidate_entry_ids,
+                "结论": "明确匹配",
+                "历史凭证号": history.voucher_no,
+                "历史凭证日期": history.voucher_date,
+                "历史凭证摘要": history.summary,
+                "历史科目": history.account_name,
+                "历史贷方金额分": history.credit_cent,
+                "历史行定位": history.entry_id,
+                "历史来源文件": history.source.file_id,
+                "历史来源工作表": history.source.sheet_name,
+                "历史来源行": history.source.row_start,
+                "历史业务项目": item_id,
+                "历史业务名称": names.get(item_id, ""),
+                "历史证据质量": quality,
             }
         )
         records.append(record)
     return PayableTraceOutcome(tuple(matches), tuple(clues), tuple(records))
+
+
+def unresolved_history_debit_accounts(
+    components: Sequence[CashflowComponent],
+    decisions: Sequence[ClassificationDecision],
+    entries: Sequence[NormalizedEntry],
+    summary_semantics: Mapping[str, object],
+    thresholds,
+    dictionary: AccountDictionary,
+) -> tuple[str, ...]:
+    """只列已满足原追查条件、但借方非税路径尚无词典命中的科目完整路径。"""
+    performance_cent = int(thresholds.performance_cent)
+    targets = [
+        (component, decision)
+        for component, decision in zip(components, decisions)
+        if _is_trace_target(component, decision, summary_semantics, performance_cent)
+    ]
+    if not targets:
+        return ()
+    entries_by_voucher, credits_by_account, debits_by_account, locations_by_reference, dates = _trace_entry_indexes(entries)
+    missing: dict[str, None] = {}
+    for component, _decision in targets:
+        history, _reason, _reference, _candidates, payment_counterparts = _locate_candidate_history(
+            component, entries_by_voucher, credits_by_account, debits_by_account, locations_by_reference, dates
+        )
+        if history is None:
+            continue
+        nature_accounts = _debit_nature_accounts(history, entries_by_voucher, payment_counterparts)
+        if not nature_accounts:
+            continue
+        synthetic = CashflowComponent(
+            component_id=f"HIST-{history.entry_id}",
+            voucher_key=history.voucher_key,
+            summary=history.summary,
+            cash_delta_cent=-history.credit_cent,
+        )
+        for account in nature_accounts:
+            if score_dictionary_hits(replace(synthetic, counterpart_accounts=(account,)), dictionary):
+                continue
+            missing.setdefault(account, None)
+    return tuple(missing)
