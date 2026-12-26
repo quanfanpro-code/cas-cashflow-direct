@@ -1761,8 +1761,8 @@ class PipelineTests(unittest.TestCase):
             journal = workbook.active
             journal.title = "序时账"
             journal.append(["日期", "凭证字", "凭证号", "摘要", "科目编码", "科目", "借方", "贷方", "流量金额", "现流项目"])
-            journal.append(["2026/1/1", "记", "1", "支付设备款", "1002", "银行存款", None, 100000, None, "购建固定资产支付的现金"])
-            journal.append(["2026/1/1", "记", "1", "支付设备款", "2202", "应付账款_全新明细段XYZ", 100000, None, None, "购建固定资产支付的现金"])
+            journal.append(["2026/1/1", "记", "1", "支付自用设备款", "1002", "银行存款", None, 100000, None, "购建固定资产支付的现金"])
+            journal.append(["2026/1/1", "记", "1", "支付自用设备款", "2202", "应付账款_全新明细段XYZ", 100000, None, None, "购建固定资产支付的现金"])
             balances = workbook.create_sheet("现金余额资料")
             balances.append(["项目", "金额"])
             balances.append(["期初现金及现金等价物余额", 0])

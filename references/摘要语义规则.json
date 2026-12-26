@@ -18,7 +18,7 @@
       "reason": "句首或日期后的单字“收”表示本笔现金流入，不得因固定词典只列长词而遗漏",
       "status": "active",
       "version": "1",
-      "pattern": "^(?:\\d{1,4}(?:[./-]\\d{1,2}){1,2})?\\s*(收)",
+      "pattern": "^(?:\\d{1,4}(?:[./-]\\d{1,2}){1,2})?\\s*(收)(?!购)",
       "value": "inflow"
     },
     {
@@ -77,7 +77,7 @@
       {"slot": "business_object", "value": "staff_compensation", "terms": ["职工薪酬", "员工薪酬", "人工薪酬", "人员薪酬", "员工福利", "职工福利", "节日福利", "工会经费", "工会会费", "工资薪金", "社会保险费", "住房公积金", "工资", "奖金", "社保", "公积金"]},
       {"slot": "business_object", "value": "staff_individual_tax", "terms": ["代扣代缴个人所得税", "代扣个人所得税", "代缴个人所得税", "缴纳个人所得税", "个人所得税", "代扣个税", "代缴个税", "个税"]},
       {"slot": "business_object", "value": "employee_individual_tax", "terms": ["代扣代缴工资个税", "代缴工资个税", "工资薪金个税", "工资个税", "股权激励个税"]},
-      {"slot": "business_object", "value": "shareholder_individual_tax", "terms": ["分红个税", "股利个税"]},
+      {"slot": "business_object", "value": "shareholder_individual_tax", "terms": ["股利个人所得税", "分红个人所得税", "分红个税", "股利个税"]},
       {"slot": "business_object", "value": "tax_refund", "terms": ["增值税留抵退税", "出口退税", "税费返还", "退税款", "退税"]},
       {"slot": "business_object", "value": "tax_payment", "terms": ["企业所得税", "环境保护税", "地方教育费附加", "增值税", "所得税", "环保税", "车船税", "房产税", "土地使用税", "土地增值税", "消费税", "资源税", "城建税", "教育费附加", "地方教育费", "印花税", "附加税", "税费", "税款"]},
       {"slot": "business_object", "value": "asset_acquisition_tax", "terms": ["车辆购置税", "耕地占用税", "契税"]},
@@ -104,7 +104,7 @@
       {"slot": "business_object", "value": "capital_contribution", "terms": ["股东出资款", "增资款", "资本金", "实收资本", "吸收投资款"]},
       {"slot": "business_object", "value": "borrowing", "terms": ["银行借款", "借款本金", "贷款本金", "借款"]},
       {"slot": "business_object", "value": "financing_other", "terms": ["其他与筹资活动有关的款项", "其他筹资活动款项", "融资保证金", "融资租赁款", "融资租赁租金", "租赁负债", "分期付款购建", "筹资活动往来款", "筹资活动其他款"]},
-      {"slot": "business_object", "value": "debt_principal", "terms": ["偿还借款本金", "归还借款本金", "偿还贷款本金", "偿还本金", "债务本金", "还本"]},
+      {"slot": "business_object", "value": "debt_principal", "terms": ["偿还借款本金", "归还借款本金", "偿还贷款本金", "偿还本金", "归还本金", "债务本金", "还本"]},
       {"slot": "business_object", "value": "dividend_interest", "terms": ["股利分配款", "利润分配款", "借款利息", "贷款利息", "偿付利息", "分红款", "股利", "利息"]}
     ],
     "counterparty_roles": [
@@ -135,11 +135,48 @@
       {"slot": "purpose", "value": "customer_project_use", "terms": ["客户项目", "履约项目"]},
       {"slot": "purpose", "value": "own_asset_use", "terms": ["自有设备", "自有资产", "厂房搬迁改造"]},
       {"slot": "attribute", "value": "employee_tax_service", "terms": ["代扣代缴工资个税", "代缴工资个税", "工资薪金个税", "工资个税", "股权激励个税"]},
-      {"slot": "attribute", "value": "shareholder_tax_service", "terms": ["分红个税", "股利个税"]},
+      {"slot": "attribute", "value": "shareholder_tax_service", "terms": ["股利个人所得税", "分红个人所得税", "分红个税", "股利个税"]},
       {"slot": "attribute", "value": "principal", "terms": ["本金"]},
       {"slot": "attribute", "value": "interest", "terms": ["利息"]},
       {"slot": "attribute", "value": "net_amount", "terms": ["现金净额", "净额"]}
     ]
+  },
+  "context_matching_terms": {
+    "ambiguous_investment_objects": ["投资款", "股权投资款", "债权投资款"],
+    "recovery_action_words": ["收回", "赎回", "回收"],
+    "capital_cues": ["出资", "增资", "实收"],
+    "generic_debt_principal_terms": ["还本", "偿还本金", "归还本金", "债务本金"],
+    "loan_principal_terms": ["借款本金", "贷款本金"],
+    "debt_interest_cues": ["借款", "贷款"],
+    "generic_bank_interest_terms": ["银行利息"],
+    "lease_financing_terms": ["融资租赁款", "融资租赁租金"],
+    "generic_deposit_terms": ["保证金", "押金"],
+    "deposit_purpose_cues": ["经营", "履约", "投标"],
+    "special_deposit_pattern": "(?:农民工?)?工资保证金|银行承兑汇票保证金|承兑汇票保证金|票据保证金|汇票保证金|承兑保证金",
+    "generic_equipment_terms": ["设备款", "设备购置款", "生产线设备款"],
+    "equipment_self_use_cues": ["自用", "自有", "固定资产", "在建工程", "长期资产", "购建"],
+    "purchase_relation_terms": ["采购", "接受劳务"],
+    "purchase_goods_terms": ["采购款", "采购货款", "购买货款"],
+    "sales_goods_terms": ["销售货款", "销售商品款", "商品销售款"],
+    "subsidiary_asset_pattern": "(?:子公司|营业单位)(?:的)?(?:设备|软件|固定资产|厂房|房产|车辆|土地|存货|材料|商品|产品|生产线)",
+    "partial_equity_pattern": "(?:少数|部分)股权",
+    "individual_tax_phrase_pattern": "(?:股利|分红)(?:个人所得税|个税)|(?:工资薪金|工资|股权激励)(?:个人所得税|个税)|个人所得税",
+    "on_behalf_tax_pattern": "代[^，,。；;]{0,10}?(?:缴纳|缴税|交税)",
+    "daishou_words": ["代收", "代转", "转付"],
+    "long_asset_noun_cues": ["固定资产", "无形资产", "长期资产", "机器设备", "生产设备"],
+    "daily_fee_cues": ["开户", "账户", "结算", "转账", "汇款", "划款", "网银"],
+    "professional_noun_cues": ["审计", "律师", "会计", "法律", "咨询"],
+    "generic_commission_terms": ["佣金", "中介费"],
+    "nonoperating_service_prefix_cues": ["并购", "收购", "股权转让", "股权", "承销", "发行", "融资", "投资", "处置"],
+    "explicit_financing_object_cues": ["债券", "融资", "证券", "股票", "股份"],
+    "generic_financing_fee_terms": ["发行服务费", "承销服务费"],
+    "staff_generic_bonus_terms": ["奖金", "节日福利"],
+    "outsource_payroll_cues": ["外包", "代发"],
+    "daily_cleaning_cues": ["保洁", "清洁", "卫生"],
+    "explicit_production_service_terms": ["生产外包服务费", "生产服务费", "委外加工费"],
+    "capital_build_cues": ["自建", "自用", "自有"],
+    "explicit_trade_goods_cues": ["货款", "商品", "原材料", "材料"],
+    "unspecified_salary_terms": ["人员薪酬", "人工薪酬"]
   },
   "frames": [
     {"frame_id": "action-object", "required_slots": ["cash_action", "business_object"]},
@@ -315,7 +352,8 @@
       "organization_suffix_non_entity_follow",
       "agent_trigger_patterns",
       "unexplained_business_patterns",
-      "program_keyword_normalization"
+      "program_keyword_normalization",
+      "context_matching_terms"
     ],
     "business_concept_fields": [
       "lexicons.slot",

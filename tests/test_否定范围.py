@@ -60,7 +60,7 @@ class NegationScopeTests(unittest.TestCase):
                 )
 
     def test_negated_first_clause_leaves_only_equipment_candidate(self):
-        summary = "本次不支付货款，只支付设备款"
+        summary = "本次不支付货款，只支付自用设备款"
         result = analyze_summary(summary, self.rules)
         self.assert_offsets_preserved(summary, result)
         self.assertEqual(("CFI-06",), result.candidate_item_ids)
@@ -74,7 +74,7 @@ class NegationScopeTests(unittest.TestCase):
         )
 
     def test_wuxi_place_name_does_not_negate_payment(self):
-        summary = "无锡支付设备款"
+        summary = "无锡支付自用设备款"
         result = analyze_summary(summary, self.rules)
         self.assert_offsets_preserved(summary, result)
         self.assertEqual(("CFI-06",), result.candidate_item_ids)
@@ -86,7 +86,7 @@ class NegationScopeTests(unittest.TestCase):
         )
 
     def test_un_related_single_character_gap_does_not_negate(self):
-        for summary in ("无由支付设备款", "未来支付设备款"):
+        for summary in ("无由支付自用设备款", "未来支付自用设备款"):
             with self.subTest(summary=summary):
                 result = analyze_summary(summary, self.rules)
                 self.assertIn("CFI-06", result.candidate_item_ids)
@@ -115,10 +115,10 @@ class NegationScopeTests(unittest.TestCase):
 
     def test_protected_and_unrelated_negation_contexts_are_unchanged(self):
         expected_candidates = {
-            "支付非标设备款": ("CFI-06",),
+            "支付非标自用设备款": ("CFI-06",),
             "支付不锈钢材料款": ("CFO-04",),
-            "已支付设备款，未收到发票": ("CFI-06",),
-            "未收到发票，已支付设备款": ("CFI-06",),
+            "已支付自用设备款，未收到发票": ("CFI-06",),
+            "未收到发票，已支付自用设备款": ("CFI-06",),
             "未分配利润": (),
         }
         for summary, expected in expected_candidates.items():

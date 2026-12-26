@@ -633,6 +633,392 @@ def _facts_by_slot(facts: Sequence[_Fact]) -> dict[str, set[str]]:
     return values
 
 
+def _apply_contextual_semantic_rules(
+    summary: str,
+    facts: Sequence[_Fact],
+    rules: Mapping[str, object],
+    governed_ranges: Sequence[tuple[int, int]] = (),
+) -> list[_Fact]:
+    cfg = rules.get("context_matching_terms", {})
+    if not isinstance(cfg, Mapping):
+        return list(facts)
+
+    def words(key: str) -> tuple[str, ...]:
+        value = cfg.get(key, ())
+        if isinstance(value, str):
+            return (value,)
+        return tuple(value) if isinstance(value, (list, tuple)) else ()
+
+    def has(text: str, key: str) -> bool:
+        return any(word in text for word in words(key))
+
+    def pattern(key: str) -> str:
+        value = cfg.get(key, "")
+        return value if isinstance(value, str) else ""
+
+    def retag(fact: _Fact, slot: str | None = None, value: str | None = None) -> _Fact:
+        return _Fact(
+            slot or fact.slot,
+            value or fact.value,
+            fact.text,
+            fact.start,
+            fact.end,
+            fact.source,
+        )
+
+    current = list(facts)
+    masked_chars = list(summary)
+    for fact in current:
+        if fact.slot == "counterparty_entity" or fact.slot.startswith("noise"):
+            for index in range(fact.start, fact.end):
+                masked_chars[index] = "\u3000"
+    for start, end in governed_ranges:
+        for index in range(start, end):
+            masked_chars[index] = "\u3000"
+    masked = "".join(masked_chars)
+    clauses = [(m.start(), m.end()) for m in re.finditer(r"[^，,。；;]+", summary)]
+
+    def clause_span(fact: _Fact) -> tuple[int, int]:
+        for start, end in clauses:
+            if start <= fact.start and fact.end <= end:
+                return start, end
+        return 0, len(summary)
+
+    def replace_object_span(
+        start: int, end: int, value: str, drop_attribute_values: tuple[str, ...] = ()
+    ) -> None:
+        nonlocal current
+        span = ((start, end),)
+        if any(
+            f.slot == "business_object"
+            and f.source == "agent"
+            and _overlaps(f.start, f.end, span)
+            for f in current
+        ):
+            return
+        current = [
+            f
+            for f in current
+            if not (
+                f.source != "agent"
+                and (
+                    (f.slot == "business_object" and _overlaps(f.start, f.end, span))
+                    or (
+                        f.slot == "attribute"
+                        and f.value in drop_attribute_values
+                        and _overlaps(f.start, f.end, span)
+                    )
+                )
+            )
+        ]
+        current.append(_Fact("business_object", value, summary[start:end], start, end))
+
+    tax_pattern = pattern("individual_tax_phrase_pattern")
+    for match in re.finditer(tax_pattern, masked) if tax_pattern else ():
+        text = summary[match.start() : match.end()]
+        value = (
+            "shareholder_individual_tax"
+            if text.startswith(("股利", "分红"))
+            else "staff_individual_tax"
+            if text == "个人所得税"
+            else "employee_individual_tax"
+        )
+        if any(
+            f.slot == "business_object"
+            and f.value == value
+            and f.start <= match.start()
+            and match.end() <= f.end
+            for f in current
+        ):
+            continue
+        replace_object_span(match.start(), match.end(), value)
+
+    deposit_pattern = pattern("special_deposit_pattern")
+    for match in re.finditer(deposit_pattern, masked) if deposit_pattern else ():
+        replace_object_span(
+            match.start(), match.end(), "unspecified_object", ("restricted_account",)
+        )
+
+    doc_spans = [
+        (f.start, f.end)
+        for f in current
+        if f.slot == "document_context" and f.value == "invoice"
+    ] + [(m.start(), m.end()) for m in re.finditer(r"单据|收据", masked)]
+    trade_goods_spans = [
+        (f.start, f.end, id(f))
+        for f in current
+        if f.slot == "business_object" and f.value == "trade_goods"
+    ]
+    context_action_ids: set[int] = set()
+    document_goods_ids: set[int] = set()
+    for fact in current:
+        if fact.slot != "cash_action" or fact.source == "agent":
+            continue
+        if fact.value == "inflow" and fact.text in {"收到", "取得", "收取", "收"}:
+            for ds, _ in doc_spans:
+                if fact.end > ds:
+                    continue
+                adjacent = [
+                    obj_id
+                    for os, oe, obj_id in trade_goods_spans
+                    if fact.end <= os and oe == ds
+                ]
+                if adjacent or fact.end == ds:
+                    context_action_ids.add(id(fact))
+                    document_goods_ids.update(adjacent)
+                    break
+        if (
+            (fact.text == "收款" and masked[max(0, fact.start - 4) : fact.start] == "票据到期")
+            or (fact.text == "付款" and masked[max(0, fact.start - 2) : fact.start] == "逾期")
+        ):
+            context_action_ids.add(id(fact))
+
+    current = [
+        retag(f, slot="context_role")
+        if (
+            f.source != "agent"
+            and f.slot == "counterparty_role"
+            and f.value == "employee"
+            and f.text == "员工"
+            and summary[max(0, f.start - 1) : f.start] == "人"
+        )
+        else retag(f, slot="context_action")
+        if id(f) in context_action_ids
+        else f
+        for f in current
+    ]
+
+    clause_cache: dict[tuple[int, int], tuple[dict[str, set[str]], set[str]]] = {}
+
+    def local_context(fact: _Fact) -> tuple[str, str, dict[str, set[str]], set[str]]:
+        cs, ce = clause_span(fact)
+        if (cs, ce) not in clause_cache:
+            inside = [f for f in current if cs <= f.start and f.end <= ce]
+            clause_cache[(cs, ce)] = (
+                _facts_by_slot(inside),
+                {f.text for f in inside if f.slot == "cash_action"},
+            )
+        values, action_texts = clause_cache[(cs, ce)]
+        return masked[cs:ce], masked[max(cs, fact.start - 8) : fact.start], values, action_texts
+
+    invoice_spans = tuple(
+        (f.start, f.end)
+        for f in current
+        if f.slot == "document_context" and f.value == "invoice"
+    )
+    demoted: list[_Fact] = []
+    for fact in current:
+        if fact.slot != "business_object" or fact.source == "agent":
+            demoted.append(fact)
+            continue
+        ctx, before, lv, action_texts = local_context(fact)
+        actions = lv.get("cash_action", set())
+        roles = lv.get("counterparty_role", set())
+        purps = lv.get("purpose", set())
+        rel_vals = lv.get("business_relation", set())
+        has_refund = "refund" in lv
+        inflow_only = "inflow" in actions and "outflow" not in actions
+        outflow = "outflow" in actions
+        daishou = has(ctx, "daishou_words")
+        v = fact.value
+        t = fact.text
+        drop = False
+        if v == "investment_principal":
+            drop = (
+                inflow_only
+                and t in words("ambiguous_investment_objects")
+                and not action_texts.intersection(words("recovery_action_words"))
+            ) or (outflow and has_refund)
+        elif v == "capital_contribution":
+            drop = has_refund or (
+                t == "资本金" and not ({"shareholder"} & roles or has(ctx, "capital_cues"))
+            )
+        elif v == "borrowing" and inflow_only:
+            drop = (
+                "收回" in action_texts
+                or has_refund
+                or "退回" in ctx
+                or bool(re.search(r"(?:归还|偿还|还款)[^，,。；;]{0,4}$", before))
+                or (
+                    "银行" not in ctx
+                    and "借入" not in ctx
+                    and "shareholder" not in roles
+                    and (t in words("loan_principal_terms") or t == "借款")
+                )
+            )
+        elif v == "debt_principal":
+            drop = t in words("generic_debt_principal_terms") and not has(ctx, "debt_interest_cues")
+        elif v == "bank_deposit_interest":
+            drop = "inflow" not in actions or (
+                t in words("generic_bank_interest_terms") and "存款" not in ctx
+            )
+        elif v == "dividend_interest":
+            drop = t == "利息" and not has(ctx, "debt_interest_cues")
+        elif v == "financing_other":
+            drop = t in words("lease_financing_terms") and inflow_only
+        elif v == "operating_deposit":
+            drop = (
+                t in words("generic_deposit_terms")
+                and "operating_use" not in purps
+                and not has(ctx, "deposit_purpose_cues")
+            )
+        elif v == "employee_advance":
+            drop = t == "备用金" and "employee" not in roles and "领用" not in ctx
+        elif v == "sales_note_collection":
+            drop = t == "票据到期收款" and "销售" not in ctx and "销货" not in ctx
+        elif v == "long_asset_disposal":
+            drop = t == "资产处置款" and not has(ctx, "long_asset_noun_cues")
+        elif v == "long_asset_acquisition":
+            drop = t in words("generic_equipment_terms") and not (
+                outflow
+                and (
+                    "purchase" in rel_vals
+                    or "own_asset_use" in purps
+                    or "capital_use" in purps
+                    or has(ctx, "equipment_self_use_cues")
+                )
+            )
+        elif v == "trade_goods":
+            bare_purchase = (
+                outflow
+                and t == "采购款"
+                and not has_refund
+                and not has(ctx, "explicit_trade_goods_cues")
+                and "long_asset_acquisition" not in lv.get("business_object", set())
+            )
+            drop = bare_purchase or (
+                (inflow_only and t in words("purchase_goods_terms") and not has_refund)
+                or (outflow and t in words("sales_goods_terms") and not has_refund)
+                or (inflow_only and "supplier" in roles and not has_refund)
+                or (inflow_only and daishou)
+            )
+        elif v == "service_revenue":
+            drop = inflow_only and daishou
+        elif v == "subsidiary_business":
+            sub_asset_pattern = pattern("subsidiary_asset_pattern")
+            sub_equity_pattern = pattern("partial_equity_pattern")
+            drop = (
+                (("dispose" in rel_vals or "acquire" in rel_vals) and bool(sub_asset_pattern and re.search(sub_asset_pattern, ctx)))
+                or bool(sub_equity_pattern and re.search(sub_equity_pattern, ctx))
+            )
+        elif v == "tax_payment":
+            on_behalf_pattern = pattern("on_behalf_tax_pattern")
+            drop = bool(on_behalf_pattern and re.search(on_behalf_pattern, ctx)) or any(
+                _overlaps(fact.start, fact.end, (span,)) for span in invoice_spans
+            )
+        elif v in {"shareholder_individual_tax", "employee_individual_tax", "staff_individual_tax"}:
+            drop = inflow_only and not has_refund
+        elif v == "operating_professional_service":
+            drop = (
+                inflow_only
+                or (
+                    t in words("generic_commission_terms")
+                    and not (
+                        has(ctx, "professional_noun_cues")
+                        or "sale" in rel_vals
+                        or "purchase" in rel_vals
+                        or "operating_use" in purps
+                    )
+                )
+                or has(before, "nonoperating_service_prefix_cues")
+            )
+        elif v == "acquisition_service":
+            drop = inflow_only or (t == "尽调服务费" and "并购" not in ctx and "收购" not in ctx)
+        elif v == "engineering_service":
+            drop = not ("capital_use" in purps or has(ctx, "capital_build_cues"))
+        elif v == "production_service":
+            drop = inflow_only or not (
+                "production_use" in purps or t in words("explicit_production_service_terms")
+            )
+        elif v == "customer_project_service":
+            drop = inflow_only
+        elif v == "maintenance_service":
+            drop = inflow_only or not ("administrative_use" in purps or "日常" in t)
+        elif v == "financing_service":
+            drop = inflow_only or (
+                t in words("generic_financing_fee_terms")
+                and not has(ctx, "explicit_financing_object_cues")
+            )
+        elif v == "staff_compensation":
+            drop = "employee" not in roles and (
+                bool({"customer", "supplier"} & roles)
+                or t in words("staff_generic_bonus_terms")
+                or t in words("unspecified_salary_terms")
+                or has(ctx, "outsource_payroll_cues")
+            )
+        elif v == "tax_refund":
+            drop = "inflow" not in actions and "缴回" not in action_texts
+        elif v == "asset_acquisition_tax":
+            drop = not (
+                outflow
+                and (
+                    "自用" in ctx
+                    or "自有" in ctx
+                    or "own_asset_use" in purps
+                    or "capital_use" in purps
+                )
+            )
+        elif v == "utility_fund":
+            drop = not outflow or daishou
+        elif v == "utilities":
+            if outflow:
+                drop = not (
+                    "production_use" in purps
+                    or "operating_use" in purps
+                    or "administrative_use" in purps
+                    or "办公" in ctx
+                )
+            else:
+                drop = not (has_refund and inflow_only and not daishou)
+        elif v in {"operating_other", "travel_expense"} and inflow_only:
+            drop = not (has_refund and not daishou)
+        if not drop and v == "operating_other" and outflow and t == "手续费":
+            drop = not ("operating_use" in purps or has(ctx, "daily_fee_cues"))
+        if not drop and v == "operating_other" and outflow and t == "清理费":
+            drop = not has(ctx, "daily_cleaning_cues")
+        if not drop and id(fact) in document_goods_ids:
+            drop = True
+        demoted.append(retag(fact, value="unspecified_object") if drop else fact)
+    current = demoted
+    clause_cache.clear()
+
+    surviving_objects = [f for f in current if f.slot == "business_object"]
+    relation_ids: set[int] = set()
+    for fact in current:
+        if fact.slot != "business_relation" or fact.source == "agent":
+            continue
+        _, _, lv, _ = local_context(fact)
+        if fact.value == "sale" and "long_asset" in lv.get("business_object", set()):
+            relation_ids.add(id(fact))
+        elif fact.value == "purchase" and fact.text in words("purchase_relation_terms"):
+            has_goods_overlap = any(
+                obj.value == "trade_goods"
+                and _overlaps(fact.start, fact.end, ((obj.start, obj.end),))
+                for obj in surviving_objects
+            )
+            if not has_goods_overlap and "long_asset_acquisition" not in lv.get("business_object", set()):
+                relation_ids.add(id(fact))
+    current = [retag(f, slot="context_relation") if id(f) in relation_ids else f for f in current]
+    clause_cache.clear()
+
+    demoted = list(current)
+    for cond in current:
+        if cond.slot not in {"conditional", "uncertainty"} or cond.source == "agent":
+            continue
+        if cond.text == "待" and summary[cond.end : cond.end + 1] in {"售", "摊"}:
+            continue
+        cs, ce = clause_span(cond)
+        demoted = [
+            retag(f, value="unspecified_object")
+            if f.source != "agent" and f.slot == "business_object" and cs <= f.start and f.end <= ce
+            else retag(f, slot="context_relation")
+            if f.source != "agent" and f.slot == "business_relation" and cs <= f.start and f.end <= ce
+            else f
+            for f in demoted
+        ]
+    return demoted
+
+
 def _rule_matches(rule: Mapping[str, object], values: Mapping[str, set[str]]) -> bool:
     required = rule.get("all", {})
     excluded = rule.get("without", {})
@@ -866,6 +1252,7 @@ def _analyze(
     )
     facts = _apply_action_conditioned_object_overrides(facts, rules)
     facts = _normalize_business_relations(summary, facts, governed_ranges)
+    facts = _apply_contextual_semantic_rules(summary, facts, rules, governed_ranges)
     unexplained = _unexplained_business_spans(summary, facts, rules)
     unresolved = _unresolved_slots(facts, unexplained)
     meaningful = [

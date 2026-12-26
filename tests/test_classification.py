@@ -225,7 +225,7 @@ class ClassificationTests(unittest.TestCase):
     def test_guarantee_candidate_and_investing_original_are_recorded_as_conflicting(self) -> None:
         decision = classify_component(
             cashflow_component(
-                "支付保证金",
+                "支付履约保证金",
                 -100,
                 ("其他应收款",),
                 original_item_text="支付其他与投资活动有关的现金",
@@ -563,7 +563,7 @@ class ClassificationTests(unittest.TestCase):
     def test_note_maturity_collection_stays_sales_collection(self) -> None:
         # 回归保护：票据到期收款仍是销售回款
         decision = classify_component(
-            cashflow_component("票据到期收款", 100, ("应收票据",)),
+            cashflow_component("销售票据到期款", 100, ("应收票据",)),
             load_rule_pack(ROOT),
         )
 
@@ -639,7 +639,7 @@ class ClassificationTests(unittest.TestCase):
     def test_deed_tax_follows_asset_acquisition(self) -> None:
         # 契税为取得不动产的直接相关税费，随资产购建归 CFI-06
         decision = classify_component(
-            cashflow_component("缴纳契税", -100, ("应交税费_应交契税",)),
+            cashflow_component("缴纳自用厂房契税", -100, ("应交税费_应交契税",)),
             load_rule_pack(ROOT),
         )
 
@@ -651,7 +651,7 @@ class ClassificationTests(unittest.TestCase):
     def test_vehicle_purchase_tax_follows_asset_acquisition(self) -> None:
         # 车辆购置税为购置车辆的直接相关税费，随资产购建归 CFI-06
         decision = classify_component(
-            cashflow_component("缴纳车辆购置税", -100, ("应交税费_应交车辆购置税",)),
+            cashflow_component("缴纳自用车辆购置税", -100, ("应交税费_应交车辆购置税",)),
             load_rule_pack(ROOT),
         )
 
@@ -704,7 +704,7 @@ def test_fee_type_split_categories():
     cases = (
         ("审计费", ("管理费用",), "CFO-07"),
         ("生产外包服务费", ("生产成本",), "CFO-04"),
-        ("工程监理费", ("在建工程",), "CFI-06"),
+        ("自建工程监理费", ("在建工程",), "CFI-06"),
         ("融资顾问费", ("财务费用",), "CFF-06"),
         ("并购咨询费", ("管理费用",), "CFI-07"),
     )

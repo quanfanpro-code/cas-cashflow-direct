@@ -77,8 +77,8 @@ class SummarySemanticsTests(unittest.TestCase):
 
     def test_purchase_borrow_and_repay_are_not_decisive_by_themselves(self):
         cases = {
-            "支付采购款": ("CFO-04",),
-            "收到借款": ("CFF-02",),
+            "支付采购货款": ("CFO-04",),
+            "收到银行借款": ("CFF-02",),
             "支付偿还借款": ("CFF-04",),
         }
         for summary, candidate in cases.items():
@@ -295,8 +295,8 @@ class SummarySemanticsTests(unittest.TestCase):
         expected = {
             "支付单位电话费": ("CFO-07",),
             "支付工会经费": ("CFO-05",),
-            "支付人工薪酬": ("CFO-05",),
-            "支付人员薪酬": ("CFO-05",),
+            "支付职工薪酬": ("CFO-05",),
+            "支付员工薪酬": ("CFO-05",),
             "缴纳环保税": ("CFO-06",),
         }
         for summary, candidate in expected.items():

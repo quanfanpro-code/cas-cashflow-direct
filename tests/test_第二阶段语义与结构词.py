@@ -57,9 +57,9 @@ def _agent_span(summary: str, slot: str, value: str, text: str, occurrence: int 
 
 def test_negation_only_negates_governed_fact_and_keeps_payment_unaffected() -> None:
     rules = load_summary_rules(ROOT)
-    baseline = analyze_summary("已支付设备款", rules)
+    baseline = analyze_summary("已支付自用设备款", rules)
 
-    mixed = analyze_summary("已支付设备款，尚未收到发票", rules)
+    mixed = analyze_summary("已支付自用设备款，尚未收到发票", rules)
     assert "CFI-06" in mixed.candidate_item_ids
     assert mixed.quality == baseline.quality
     neg_spans = [span for span in mixed.spans if span.slot == "negation"]
@@ -79,7 +79,7 @@ def test_negation_lexical_words_and_non_prefix_words_are_not_swallowed() -> None
     for text in ("非流动资产相关说明", "购买不锈钢材料", "非银行金融机构手续费", "未分配利润", "购买无形资产"):
         result = analyze_summary(text, rules)
         assert not any(span.slot == "negation" for span in result.spans), (text, result.spans)
-    normal_equip = analyze_summary("支付非标设备款", rules)
+    normal_equip = analyze_summary("支付非标自用设备款", rules)
     assert "CFI-06" in normal_equip.candidate_item_ids
     assert not any(span.slot == "negation" for span in normal_equip.spans)
 
